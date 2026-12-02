@@ -73,6 +73,8 @@ pub struct TouchModifiersState {
     ctrl: ModSlot,
     space: ModSlot,
     was_space_active: bool,
+    last_physical_mods: Modifiers,
+    was_virtual_mods: Modifiers,
 }
 
 impl Default for TouchModifiersState {
@@ -87,6 +89,8 @@ impl Default for TouchModifiersState {
             ctrl: ModSlot::Off,
             space: ModSlot::Off,
             was_space_active: false,
+            last_physical_mods: Modifiers::NONE,
+            was_virtual_mods: Modifiers::NONE,
         }
     }
 }
@@ -133,20 +137,25 @@ impl TouchModifiersState {
         }
 
         let virtual_mods = self.modifiers();
-        let before = raw.modifiers;
-        let merged = merge_modifiers(before, virtual_mods);
-        if merged != before {
-            raw.modifiers = merged;
-            raw.events.push(Event::ModifiersChanged(merged));
-        }
+        let mut saw_mod_event = false;
         for ev in &mut raw.events {
             match ev {
+                Event::ModifiersChanged(mods) => {
+                    self.last_physical_mods = *mods;
+                    *mods = merge_modifiers(*mods, virtual_mods);
+                    saw_mod_event = true;
+                }
                 Event::PointerButton { modifiers, .. } | Event::Key { modifiers, .. } => {
                     *modifiers = merge_modifiers(*modifiers, virtual_mods);
                 }
                 _ => {}
             }
         }
+        let merged = merge_modifiers(self.last_physical_mods, virtual_mods);
+        if !saw_mod_event && virtual_mods != self.was_virtual_mods {
+            raw.events.push(Event::ModifiersChanged(merged));
+        }
+        self.was_virtual_mods = virtual_mods;
 
         let space_now = self.space.active();
         if space_now != self.was_space_active {
@@ -156,7 +165,7 @@ impl TouchModifiersState {
                 physical_key: Some(Key::Space),
                 pressed: space_now,
                 repeat: false,
-                modifiers: raw.modifiers,
+                modifiers: merged,
             });
         }
     }
@@ -230,7 +239,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let mut trigger_escape = false;
     let mut placed_rect: Option<Rect> = None;
 
-    egui::Area::new(egui::Id::new("filmcraft_touch_modifiers"))
+    egui::Area::new(egui::Id::unique("filmcraft_touch_modifiers"))
         .order(egui::Order::Foreground)
         .fixed_pos(at)
         .show(ctx, |ui| {
@@ -325,7 +334,7 @@ fn draw_mod_chip(ui: &mut Ui, label: &str, slot: &mut ModSlot, now_ms: f64, colo
 
     let painter = ui.painter();
     painter.rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0, border), StrokeKind::Inside);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, crate::theme::semibold(10.5), ink);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), ink);
     if slot.latched() {
         painter.circle_filled(Pos2::new(rect.center().x, rect.bottom() - 5.0), 1.8, colors.accent_text);
     }
@@ -337,7 +346,7 @@ fn draw_action_chip(ui: &mut Ui, label: &str, colors: &PillColors) -> bool {
     let ink = if resp.is_pointer_button_down_on() { colors.accent_text } else { colors.text };
     let painter = ui.painter();
     painter.rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0, colors.chip_border), StrokeKind::Inside);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, crate::theme::semibold(10.0), ink);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), ink);
     resp.clicked()
 }
 
@@ -345,7 +354,7 @@ fn draw_collapse_chip(ui: &mut Ui, glyph: &str, colors: &PillColors) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(COLLAPSE_WIDTH, CHIP_HEIGHT), Sense::click());
     let painter = ui.painter();
     painter.rect(rect, CornerRadius::same(8), colors.chip_idle, Stroke::new(1.0, colors.chip_border), StrokeKind::Inside);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::semibold(12.0), colors.text_muted);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(12.0), colors.text_muted);
     resp.clicked()
 }
 
@@ -391,15 +400,19 @@ mod tests {
 
         let mut raw = egui::RawInput::default();
         state.apply_to_raw_input(&mut raw);
-        assert!(raw.modifiers.shift);
-        assert!(raw.modifiers.ctrl);
-        assert!(raw.modifiers.command);
+        assert!(raw.events.iter().any(|e| matches!(
+            e,
+            Event::ModifiersChanged(m) if m.shift && m.ctrl && m.command
+        )));
         assert!(raw.events.iter().any(|e| matches!(e, Event::Key { key: Key::Space, pressed: true, .. })));
 
         state.clear_all();
         let mut raw_release = egui::RawInput::default();
         state.apply_to_raw_input(&mut raw_release);
-        assert!(!raw_release.modifiers.shift);
+        assert!(raw_release.events.iter().any(|e| matches!(
+            e,
+            Event::ModifiersChanged(m) if !m.shift && !m.ctrl
+        )));
         assert!(raw_release.events.iter().any(|e| matches!(e, Event::Key { key: Key::Space, pressed: false, .. })));
     }
 }
