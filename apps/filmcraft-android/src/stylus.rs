@@ -197,15 +197,11 @@ impl AndroidPointers {
         match batch.action {
             ACTION_DOWN => self.emit_press(id, pos, button, out),
             ACTION_MOVE | ACTION_HOVER_MOVE | ACTION_HOVER_ENTER => out.push(Event::PointerMoved(pos)),
-            ACTION_UP | ACTION_CANCEL => {
-                if self.primary == Some(id) {
-                    self.emit_release(pos, out);
-                }
+            ACTION_UP | ACTION_CANCEL if self.primary == Some(id) => {
+                self.emit_release(pos, out);
             }
-            ACTION_HOVER_EXIT => {
-                if self.primary.is_none() {
-                    out.push(Event::PointerGone);
-                }
+            ACTION_HOVER_EXIT if self.primary.is_none() => {
+                out.push(Event::PointerGone);
             }
             _ => {}
         }
