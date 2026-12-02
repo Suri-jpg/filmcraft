@@ -8,7 +8,7 @@
 
 /// FilmCraft as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.filmcraft.png")),
     accent: Some([0x8b, 0x5c, 0xf6]),
@@ -77,6 +77,7 @@ mod shuttle;
 pub mod source_playback;
 pub mod state;
 pub mod theme;
+pub mod touch_modifiers;
 mod theme_favorites;
 pub mod updates_ui;
 pub mod widgets;

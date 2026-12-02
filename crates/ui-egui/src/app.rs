@@ -520,6 +520,7 @@ impl eframe::App for FilmcraftApp {
         crate::framework::note_press_suffix(ctx, &raw_input.events);
         crate::framework::note_ctrl_wheels(ctx, &raw_input.events);
         crate::framework::note_escape(ctx, &raw_input.events);
+        self.ui.touch_mods.apply_to_raw_input(raw_input);
     }
 
     /// Eframe's hidden logic callback: run the logic pass, sync the IME target context, then
@@ -565,6 +566,7 @@ impl eframe::App for FilmcraftApp {
             self.suspended_ime_controls(&ctx);
         }
         self.ui_inner(ui, frame);
+        crate::touch_modifiers::show(self, &ctx);
         self.finish_ime_reset_ui(&ctx);
         crate::framework::zoom_keys(&ctx);
     }

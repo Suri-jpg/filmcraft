@@ -4,29 +4,29 @@ use serde_json::Value;
 
 use crate::FilmcraftApp;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use craft_ui::dialog::DialogHost;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use craft_update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use craft_update::updater::{Action, Status, Updater};
 
 pub(crate) struct Runtime {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     updater: Updater,
     /// The update prompt and the check result dialog.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     dialogs: DialogHost,
     /// The desktop app turns the check at start on; tests and the web build leave it off.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     startup_check: bool,
     /// The Nightly channel is updated by ArtCraft Launcher, never by this app's updater.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     disabled: bool,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     check_requested: bool,
     /// The context of the last frame, to wake the UI when a check is queued from a menu callback.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     repaint: Option<egui::Context>,
     pub(crate) manual_window_open: bool,
 }
@@ -34,17 +34,17 @@ pub(crate) struct Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             dialogs: DialogHost::new(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             startup_check: false,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             disabled: false,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             check_requested: false,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             repaint: None,
             manual_window_open: false,
         }
@@ -53,14 +53,14 @@ impl Default for Runtime {
 
 impl FilmcraftApp {
     /// Whether the app asks for a newer release when it starts (off until the desktop app turns it on).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     pub fn set_startup_update_check(&mut self, on: bool) {
         self.updates_rt.startup_check = on;
     }
 
     /// Turn the updater off: a Nightly build is updated by ArtCraft Launcher, and offering stable
     /// releases here would replace it with a different channel.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     pub fn disable_updates(&mut self) {
         self.updates_rt.disabled = true;
         self.updates_rt.startup_check = false;
@@ -68,7 +68,7 @@ impl FilmcraftApp {
 }
 
 pub(crate) fn check(app: &mut FilmcraftApp) -> Result<Value, String> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
         if app.updates_rt.disabled {
             return Err("Updates are managed by ArtCraft Launcher.".into());
@@ -80,7 +80,7 @@ pub(crate) fn check(app: &mut FilmcraftApp) -> Result<Value, String> {
         }
         Ok(Value::Null)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     {
         app.updates_rt.manual_window_open = true;
         Ok(Value::Null)
@@ -88,7 +88,7 @@ pub(crate) fn check(app: &mut FilmcraftApp) -> Result<Value, String> {
 }
 
 pub(crate) fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
         let rt = &mut app.updates_rt;
         rt.repaint = Some(ctx.clone());
@@ -102,13 +102,13 @@ pub(crate) fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
         rt.updater.tick(ctx);
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     let _ = (app, ctx);
 }
 
 pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
         if app.updates_rt.disabled {
             return;
@@ -162,7 +162,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     if app.updates_rt.manual_window_open {
         let mut open = true;
         egui::Window::new(crate::i18n::t("FilmCraft Updates"))
@@ -188,14 +188,14 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
 /// requested check ends, and it shows whenever the status is not idle: at the first start after an
 /// update, the check at start leaves `Updated` or `InstallFailed`. A check that finds a release
 /// leaves the status idle and the startup prompt takes over, so the dialog closes then.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn result_window_open(open: bool, status: &Status, check_requested: bool) -> bool {
     !matches!(status, Status::Idle) || (open && check_requested)
 }
 
 /// Opens the check result dialog on the host while it should show and feeds it the updater's
 /// status, or closes it once it should not.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn sync_check_dialog(rt: &mut Runtime) {
     use craft_ui::dialog::StackDialog;
     if !rt.manual_window_open {
@@ -217,9 +217,9 @@ fn sync_check_dialog(rt: &mut Runtime) {
 /// Starts an update that waits for the app to exit. Called from `on_exit`; dropping the updater
 /// does the same, and later calls do nothing.
 pub(crate) fn exiting(app: &mut FilmcraftApp) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     app.updates_rt.updater.start_pending_update();
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     let _ = app;
 }
 
@@ -232,7 +232,7 @@ mod tests {
     /// tick polls for the answer, so the test ticks until the prompt opens, and fails rather than
     /// waits forever if the answer never comes. A copy the launcher manages ignores the offer and
     /// fails the test.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     fn offer_and_wait(updater: &mut Updater, release: craft_update::Release) {
         let ctx = egui::Context::default();
         updater.offer(release);
@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     fn update_notes_link_reaches_the_desktop_host() {
         use std::{cell::RefCell, rc::Rc};
         let opened = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -297,7 +297,7 @@ mod tests {
     fn default_runtime_is_idle() {
         let rt = Runtime::default();
         assert!(!rt.manual_window_open);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
             assert!(!rt.startup_check);
             assert!(!rt.updater.prompt_open());
@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     fn startup_prompt_shows_and_closes() {
         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
         let ctx = egui::Context::default();
@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     fn result_window_shows_every_status_but_idle() {
         let shown = [
             Status::Checking,
@@ -351,7 +351,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
 mod nightly_tests {
     /// A Nightly build is updated by ArtCraft Launcher: the stable updater must not run, and a
     /// manual check says so instead of offering a release from another channel.

@@ -498,9 +498,19 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     v.widgets.open.weak_bg_fill = t.hover;
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
-        s.spacing.button_padding = egui::vec2(8.0, 3.0);
-        s.spacing.interact_size.y = 24.0;
+        if cfg!(target_os = "android") {
+            s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            s.spacing.button_padding = egui::vec2(12.0, 6.0);
+            s.spacing.interact_size = egui::vec2(36.0, 34.0);
+            s.spacing.scroll.bar_width = 14.0;
+            s.interaction.interact_radius = 10.0;
+            s.interaction.resize_grab_radius_side = 10.0;
+            s.interaction.resize_grab_radius_corner = 14.0;
+        } else {
+            s.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            s.spacing.button_padding = egui::vec2(8.0, 3.0);
+            s.spacing.interact_size.y = 24.0;
+        }
         s.spacing.menu_margin = egui::Margin::same(4);
         s.text_styles.insert(TextStyle::Body, FontId::new(12.0, FontFamily::Proportional));
         s.text_styles.insert(TextStyle::Button, FontId::new(12.0, FontFamily::Proportional));

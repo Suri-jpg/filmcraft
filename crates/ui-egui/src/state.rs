@@ -444,6 +444,8 @@ pub struct UiState {
     #[serde(default)]
     pub markers_panel: crate::panels::markers_panel::State,
     #[serde(skip)]
+    pub touch_mods: crate::touch_modifiers::TouchModifiersState,
+    #[serde(skip)]
     pub palette_manager: Option<crate::panels::palette_manager::Draft>,
     #[serde(skip)]
     pub marker_properties: Option<crate::panels::marker_properties::Draft>,
@@ -1015,6 +1017,7 @@ impl Default for UiState {
         Self {
             marker_properties: None,
             markers_panel: Default::default(),
+            touch_mods: Default::default(),
             palette_manager: None,
             custom_label_color: None,
             language: crate::i18n::Language::default(),
