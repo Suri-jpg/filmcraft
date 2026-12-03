@@ -3,7 +3,7 @@
 //! Converts Android `MotionEvent` samples (including 240 Hz historical coalesced points) into
 //! `egui::Event`s with strict palm rejection, barrel button secondary click, and multi-touch.
 
-use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, TouchDeviceId, TouchId, TouchPhase};
+use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, TouchDeviceId, TouchId, TouchPhase};
 
 /// Separate `TouchDeviceId`s prevent egui from treating stylus + palm as a two-finger pinch.
 pub const PEN_DEVICE: TouchDeviceId = TouchDeviceId(1);
@@ -249,7 +249,13 @@ impl AndroidPointers {
         if let Some(pm) = self.prev_mid {
             let delta = mid - pm;
             if delta.length_sq() > 0.01 {
-                out.push(Event::MouseWheel { unit: MouseWheelUnit::Point, delta, modifiers: Modifiers::NONE });
+                out.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta,
+                    phase: TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                    source: MouseWheelSource::Trackpad,
+                });
             }
         }
         if let Some(pd) = self.prev_dist
