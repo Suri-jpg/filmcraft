@@ -3,7 +3,7 @@
 //! Converts Android `MotionEvent` samples (including 240 Hz historical coalesced points) into
 //! `egui::Event`s with strict palm rejection, barrel button secondary click, and multi-touch.
 
-use egui::{Event, Modifiers, PointerButton, Pos2, TouchDeviceId, TouchId, TouchPhase};
+use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, TouchDeviceId, TouchId, TouchPhase};
 
 /// Separate `TouchDeviceId`s prevent egui from treating stylus + palm as a two-finger pinch.
 pub const PEN_DEVICE: TouchDeviceId = TouchDeviceId(1);
@@ -59,7 +59,10 @@ pub struct AndroidPointers {
     queued: Vec<MotionBatch>,
     pen: Option<i32>,
     pen_hovering: bool,
-    fingers: Vec<i32>,
+    fingers: Vec<(i32, Pos2)>,
+    two_finger_active: bool,
+    prev_mid: Option<Pos2>,
+    prev_dist: Option<f32>,
     primary: Option<i32>,
     button: Option<PointerButton>,
 }
@@ -148,41 +151,118 @@ impl AndroidPointers {
         let id = batch.pointer_id;
         let force = Some(last.pressure.clamp(0.0, 1.0));
         match batch.action {
-            ACTION_DOWN | ACTION_POINTER_DOWN => {
-                if !self.fingers.contains(&id) {
-                    self.fingers.push(id);
-                }
-                out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Start, pos, force));
-                if self.primary.is_none() {
-                    self.emit_press(id, pos, PointerButton::Primary, out);
-                }
-            }
-            ACTION_MOVE if self.fingers.contains(&id) => {
-                for s in batch.samples.iter().take(batch.samples.len().saturating_sub(1)) {
-                    let pt = Pos2::new(s.x_px / scale, s.y_px / scale);
-                    out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Move, pt, Some(s.pressure.clamp(0.0, 1.0))));
-                    if self.primary == Some(id) {
-                        out.push(Event::PointerMoved(pt));
-                    }
-                }
-                out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Move, pos, force));
-                if self.primary == Some(id) {
-                    out.push(Event::PointerMoved(pos));
-                }
-            }
-            ACTION_UP | ACTION_POINTER_UP | ACTION_CANCEL => {
-                let phase = if batch.action == ACTION_CANCEL { TouchPhase::Cancel } else { TouchPhase::End };
-                if let Some(idx) = self.fingers.iter().position(|&f| f == id) {
-                    self.fingers.remove(idx);
-                    out.push(touch_ev(FINGER_DEVICE, id, phase, pos, force));
-                }
-                if self.primary == Some(id) {
-                    self.emit_release(pos, out);
-                    out.push(Event::PointerGone);
-                }
-            }
+            ACTION_DOWN | ACTION_POINTER_DOWN => self.on_finger_down(id, pos, force, out),
+            ACTION_MOVE => self.on_finger_move(batch, id, pos, force, scale, out),
+            ACTION_UP | ACTION_POINTER_UP | ACTION_CANCEL => self.on_finger_up(batch.action, id, pos, force, out),
             _ => {}
         }
+    }
+
+    fn on_finger_down(&mut self, id: i32, pos: Pos2, force: Option<f32>, out: &mut Vec<Event>) {
+        self.upsert_finger(id, pos);
+        out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Start, pos, force));
+        if self.fingers.len() >= 2 {
+            if self.primary.is_some() {
+                self.emit_release(pos, out);
+                out.push(Event::PointerGone);
+            }
+            self.two_finger_active = true;
+            let (mid, dist) = two_finger_metrics(&self.fingers);
+            self.prev_mid = Some(mid);
+            self.prev_dist = Some(dist);
+        } else if !self.two_finger_active && self.primary.is_none() {
+            self.emit_press(id, pos, PointerButton::Primary, out);
+        }
+    }
+
+    fn on_finger_move(
+        &mut self,
+        batch: &MotionBatch,
+        id: i32,
+        pos: Pos2,
+        force: Option<f32>,
+        scale: f32,
+        out: &mut Vec<Event>,
+    ) {
+        if !self.upsert_existing_finger(id, pos) {
+            return;
+        }
+        if self.two_finger_active {
+            out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Move, pos, force));
+            self.emit_two_finger_wheel_and_zoom(out);
+            return;
+        }
+        for s in batch.samples.iter().take(batch.samples.len().saturating_sub(1)) {
+            let pt = Pos2::new(s.x_px / scale, s.y_px / scale);
+            out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Move, pt, Some(s.pressure.clamp(0.0, 1.0))));
+            if self.primary == Some(id) {
+                out.push(Event::PointerMoved(pt));
+            }
+        }
+        out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Move, pos, force));
+        if self.primary == Some(id) {
+            out.push(Event::PointerMoved(pos));
+        }
+    }
+
+    fn on_finger_up(&mut self, action: i32, id: i32, pos: Pos2, force: Option<f32>, out: &mut Vec<Event>) {
+        let phase = if action == ACTION_CANCEL { TouchPhase::Cancel } else { TouchPhase::End };
+        if let Some(idx) = self.fingers.iter().position(|(f, _)| *f == id) {
+            self.fingers.remove(idx);
+            out.push(touch_ev(FINGER_DEVICE, id, phase, pos, force));
+        }
+        if self.fingers.len() < 2 {
+            self.prev_mid = None;
+            self.prev_dist = None;
+        }
+        if self.fingers.is_empty() {
+            self.two_finger_active = false;
+        }
+        if self.primary == Some(id) {
+            self.emit_release(pos, out);
+            out.push(Event::PointerGone);
+        }
+    }
+
+    fn upsert_finger(&mut self, id: i32, pos: Pos2) {
+        if let Some(entry) = self.fingers.iter_mut().find(|(f, _)| *f == id) {
+            entry.1 = pos;
+        } else {
+            self.fingers.push((id, pos));
+        }
+    }
+
+    fn upsert_existing_finger(&mut self, id: i32, pos: Pos2) -> bool {
+        if let Some(entry) = self.fingers.iter_mut().find(|(f, _)| *f == id) {
+            entry.1 = pos;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit_two_finger_wheel_and_zoom(&mut self, out: &mut Vec<Event>) {
+        if self.fingers.len() < 2 {
+            return;
+        }
+        let (mid, dist) = two_finger_metrics(&self.fingers);
+        if let Some(pm) = self.prev_mid {
+            let delta = mid - pm;
+            if delta.length_sq() > 0.01 {
+                out.push(Event::MouseWheel { unit: MouseWheelUnit::Point, delta, modifiers: Modifiers::NONE });
+            }
+        }
+        if let Some(pd) = self.prev_dist
+            && pd > 10.0
+            && dist > 10.0
+        {
+            let ratio = (dist / pd).clamp(0.5, 2.0);
+            if (ratio - 1.0).abs() > 0.002 {
+                out.push(Event::Zoom(ratio));
+            }
+        }
+        self.prev_mid = Some(mid);
+        self.prev_dist = Some(dist);
     }
 
     fn handle_mouse(&mut self, batch: &MotionBatch, pos: Pos2, out: &mut Vec<Event>) {
@@ -208,13 +288,16 @@ impl AndroidPointers {
     }
 
     fn cancel_fingers(&mut self, pos: Pos2, out: &mut Vec<Event>) {
-        for id in std::mem::take(&mut self.fingers) {
+        for (id, _) in std::mem::take(&mut self.fingers) {
             out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Cancel, pos, None));
             if self.primary == Some(id) {
                 self.emit_release(pos, out);
                 out.push(Event::PointerGone);
             }
         }
+        self.two_finger_active = false;
+        self.prev_mid = None;
+        self.prev_dist = None;
     }
 
     fn emit_press(&mut self, id: i32, pos: Pos2, button: PointerButton, out: &mut Vec<Event>) {
@@ -230,6 +313,12 @@ impl AndroidPointers {
             out.push(Event::PointerButton { pos, button, pressed: false, modifiers: Modifiers::NONE });
         }
     }
+}
+
+fn two_finger_metrics(fingers: &[(i32, Pos2)]) -> (Pos2, f32) {
+    let (p0, p1) = (fingers[0].1, fingers[1].1);
+    let mid = Pos2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+    (mid, p0.distance(p1))
 }
 
 fn touch_ev(device: TouchDeviceId, id: i32, phase: TouchPhase, pos: Pos2, force: Option<f32>) -> Event {
@@ -266,5 +355,48 @@ mod tests {
         let evs = ptrs.drain_events(2.0);
         assert!(evs.iter().any(|e| matches!(e, Event::Touch { device_id, phase: TouchPhase::Cancel, .. } if *device_id == FINGER_DEVICE)));
         assert!(evs.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. })));
+    }
+
+    #[test]
+    fn two_finger_scroll_cancels_primary_and_emits_wheel_and_zoom() {
+        let mut ptrs = AndroidPointers::default();
+        ptrs.push_batch(MotionBatch {
+            action: ACTION_DOWN,
+            pointer_id: 1,
+            tool_type: TOOL_TYPE_FINGER,
+            buttons: 0,
+            samples: vec![sample(100.0, 200.0, 1.0)],
+        });
+        ptrs.drain_events(1.0);
+
+        ptrs.push_batch(MotionBatch {
+            action: ACTION_POINTER_DOWN,
+            pointer_id: 2,
+            tool_type: TOOL_TYPE_FINGER,
+            buttons: 0,
+            samples: vec![sample(200.0, 200.0, 1.0)],
+        });
+        let down_evs = ptrs.drain_events(1.0);
+        assert!(down_evs.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. })));
+        assert!(down_evs.iter().any(|e| matches!(e, Event::PointerGone)));
+
+        ptrs.push_batch(MotionBatch {
+            action: ACTION_MOVE,
+            pointer_id: 1,
+            tool_type: TOOL_TYPE_FINGER,
+            buttons: 0,
+            samples: vec![sample(80.0, 160.0, 1.0)],
+        });
+        ptrs.push_batch(MotionBatch {
+            action: ACTION_MOVE,
+            pointer_id: 2,
+            tool_type: TOOL_TYPE_FINGER,
+            buttons: 0,
+            samples: vec![sample(240.0, 160.0, 1.0)],
+        });
+        let move_evs = ptrs.drain_events(1.0);
+        assert!(!move_evs.iter().any(|e| matches!(e, Event::PointerMoved(_))));
+        assert!(move_evs.iter().any(|e| matches!(e, Event::MouseWheel { delta, .. } if delta.y < 0.0)));
+        assert!(move_evs.iter().any(|e| matches!(e, Event::Zoom(z) if *z > 1.0)));
     }
 }
