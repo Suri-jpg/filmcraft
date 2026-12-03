@@ -77,6 +77,7 @@ mod shuttle;
 pub mod source_playback;
 pub mod state;
 pub mod theme;
+pub mod timeline_bar;
 pub mod touch_modifiers;
 mod theme_favorites;
 pub mod updates_ui;

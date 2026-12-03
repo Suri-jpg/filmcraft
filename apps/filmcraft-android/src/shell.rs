@@ -18,6 +18,7 @@ pub struct ShellHub {
     files: OnceLock<Arc<AndroidFiles>>,
     ctx: Mutex<Option<egui::Context>>,
     waker: Mutex<Option<AndroidAppWaker>>,
+    safe_area_px: Mutex<[f32; 4]>,
 }
 
 static HUB: OnceLock<Arc<ShellHub>> = OnceLock::new();
@@ -30,6 +31,7 @@ pub fn hub() -> Arc<ShellHub> {
             files: OnceLock::new(),
             ctx: Mutex::new(None),
             waker: Mutex::new(None),
+            safe_area_px: Mutex::new([0.0; 4]),
         })
     }))
 }
@@ -78,6 +80,11 @@ impl ShellHub {
     pub fn files(&self) -> Option<&Arc<AndroidFiles>> {
         self.files.get()
     }
+
+    pub fn set_safe_area_insets(&self, insets_px: [f32; 4]) {
+        *self.safe_area_px.lock().unwrap_or_else(|e| e.into_inner()) = insets_px;
+        self.wake();
+    }
 }
 
 pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
@@ -109,6 +116,7 @@ pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
             let _ = hub.files.set(Arc::clone(&files));
 
             let mut app = FilmcraftApp::new(Session::default());
+            app.audio = Some(Box::new(crate::audio::AndroidAudioOut::new()));
             app.ui.touch_mods.visible = true;
             app.hooks.run_dialog = Some(Box::new(move |dialog| files.run_dialog(dialog)));
             app.hooks.clipboard_text = Some(Box::new(jni_bridge::get_clipboard_text));
@@ -133,6 +141,14 @@ impl eframe::App for AndroidShell {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let ppp = ctx.pixels_per_point();
+        let scale = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+        let [l, t, r, b] = *self.hub.safe_area_px.lock().unwrap_or_else(|e| e.into_inner());
+        raw.safe_area_insets = Some(egui::MarginF32 {
+            left: l / scale,
+            top: t / scale,
+            right: r / scale,
+            bottom: b / scale,
+        });
         let mut ptr_events = self.hub.pointers.lock().unwrap_or_else(|e| e.into_inner()).drain_events(ppp);
         raw.events.append(&mut ptr_events);
         let mut ime = self.hub.ime_events.lock().unwrap_or_else(|e| e.into_inner());
@@ -148,6 +164,9 @@ impl eframe::App for AndroidShell {
         if wants_ime != self.ime_open {
             self.ime_open = wants_ime;
             jni_bridge::set_soft_keyboard_visible(wants_ime);
+        }
+        if self.hub.pointers.lock().unwrap_or_else(|e| e.into_inner()).has_pending_long_press() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         }
     }
 

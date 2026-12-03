@@ -500,12 +500,12 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     ctx.global_style_mut(|s| {
         if cfg!(target_os = "android") {
             s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-            s.spacing.button_padding = egui::vec2(12.0, 6.0);
-            s.spacing.interact_size = egui::vec2(36.0, 34.0);
+            s.spacing.button_padding = egui::vec2(12.0, 8.0);
+            s.spacing.interact_size = egui::vec2(44.0, 44.0);
             s.spacing.scroll.bar_width = 14.0;
-            s.interaction.interact_radius = 10.0;
-            s.interaction.resize_grab_radius_side = 10.0;
-            s.interaction.resize_grab_radius_corner = 14.0;
+            s.interaction.interact_radius = 12.0;
+            s.interaction.resize_grab_radius_side = 12.0;
+            s.interaction.resize_grab_radius_corner = 16.0;
         } else {
             s.spacing.item_spacing = egui::vec2(6.0, 4.0);
             s.spacing.button_padding = egui::vec2(8.0, 3.0);

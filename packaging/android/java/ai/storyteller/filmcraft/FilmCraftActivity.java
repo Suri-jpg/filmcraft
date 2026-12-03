@@ -7,9 +7,13 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Process;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
@@ -48,6 +52,9 @@ public class FilmCraftActivity extends NativeActivity {
     private int nextReq = 1;
     private EditText imeBridge;
     private boolean resettingImeText = false;
+    private volatile boolean audioRunning = false;
+    private Thread audioThread;
+    private AudioTrack audioTrack;
 
     private static native void nativeRegisterActivity(Activity activity);
     private static native void nativeOnPointerBatch(int action, int pointerId, int toolType, int buttons, float[] samples);
@@ -56,6 +63,8 @@ public class FilmCraftActivity extends NativeActivity {
     private static native void nativeOnSafOpened(long ticket, String[] localPaths);
     private static native void nativeOnSafSaved(long ticket, String localPath);
     private static native void nativeOnSafCancelled(long ticket);
+    private static native void nativeAudioFill(float[] buffer);
+    private static native void nativeOnSafeAreaInsets(int left, int top, int right, int bottom);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -93,6 +102,16 @@ public class FilmCraftActivity extends NativeActivity {
                     | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             );
         }
+        getWindow().getDecorView().setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.graphics.Insets ins = insets.getInsets(WindowInsets.Type.displayCutout());
+                nativeOnSafeAreaInsets(ins.left, ins.top, ins.right, ins.bottom);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && insets.getDisplayCutout() != null) {
+                android.view.DisplayCutout dc = insets.getDisplayCutout();
+                nativeOnSafeAreaInsets(dc.getSafeInsetLeft(), dc.getSafeInsetTop(), dc.getSafeInsetRight(), dc.getSafeInsetBottom());
+            }
+            return v.onApplyWindowInsets(insets);
+        });
     }
 
     private void installImeBridge() {
@@ -222,6 +241,57 @@ public class FilmCraftActivity extends NativeActivity {
                 imeBridge.setVisibility(View.GONE);
             }
         });
+    }
+
+    public synchronized void startAudioOut(int sampleRate, int channels) {
+        stopAudioOut();
+        int chMask = channels <= 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
+        int minBytes = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_FLOAT);
+        int bufBytes = Math.max(minBytes, 4096 * channels * 4);
+        AudioTrack track = new AudioTrack.Builder()
+            .setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build())
+            .setAudioFormat(new AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                .setChannelMask(chMask)
+                .build())
+            .setBufferSizeInBytes(bufBytes)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build();
+        audioTrack = track;
+        audioRunning = true;
+        track.play();
+        final int chunkFloats = 1024 * channels;
+        audioThread = new Thread(() -> {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+            float[] buf = new float[chunkFloats];
+            while (audioRunning) {
+                nativeAudioFill(buf);
+                if (!audioRunning) break;
+                track.write(buf, 0, buf.length, AudioTrack.WRITE_BLOCKING);
+            }
+        }, "FilmCraftAudio");
+        audioThread.start();
+    }
+
+    public synchronized void stopAudioOut() {
+        audioRunning = false;
+        if (audioTrack != null) {
+            try { audioTrack.pause(); } catch (Throwable ignored) {}
+            try { audioTrack.flush(); } catch (Throwable ignored) {}
+        }
+        if (audioThread != null) {
+            try { audioThread.join(250); } catch (InterruptedException ignored) {}
+            audioThread = null;
+        }
+        if (audioTrack != null) {
+            try { audioTrack.stop(); } catch (Throwable ignored) {}
+            try { audioTrack.release(); } catch (Throwable ignored) {}
+            audioTrack = null;
+        }
     }
 
     public String getClipboardText() {

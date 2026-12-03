@@ -567,6 +567,7 @@ impl eframe::App for FilmcraftApp {
         }
         self.ui_inner(ui, frame);
         crate::touch_modifiers::show(self, &ctx);
+        crate::timeline_bar::show(self, &ctx);
         self.finish_ime_reset_ui(&ctx);
         crate::framework::zoom_keys(&ctx);
     }

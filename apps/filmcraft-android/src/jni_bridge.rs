@@ -224,3 +224,52 @@ pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnS
         files.on_saf_cancelled(ticket as u64);
     }
 }
+
+pub fn start_audio_out(sample_rate: u32, channels: i32) -> Result<(), String> {
+    with_activity(|env, act| {
+        env.call_method(
+            act,
+            "startAudioOut",
+            "(II)V",
+            &[JValue::Int(sample_rate as jint), JValue::Int(channels as jint)],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+pub fn stop_audio_out() {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "stopAudioOut", "()V", &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+// SAFETY: Called by `FilmCraftActivity`'s dedicated `AudioTrack` thread to pull interleaved f32 PCM.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeAudioFill(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    out_array: JFloatArray<'_>,
+) {
+    let Ok(len) = env.get_array_length(&out_array) else { return };
+    if len <= 0 {
+        return;
+    }
+    let mut buf = vec![0.0_f32; len as usize];
+    crate::audio::fill_audio_buffer(&mut buf);
+    let _ = env.set_float_array_region(&out_array, 0, &buf);
+}
+
+// SAFETY: Called by `FilmCraftActivity` via JNI when display cutout / safe-area insets change.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnSafeAreaInsets(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    left: jint,
+    top: jint,
+    right: jint,
+    bottom: jint,
+) {
+    shell::hub().set_safe_area_insets([left.max(0) as f32, top.max(0) as f32, right.max(0) as f32, bottom.max(0) as f32]);
+}
