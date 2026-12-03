@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use filmcraft_ui_egui::hooks::AudioOut;
+use filmcraft_ui_egui::AudioOut;
 
 use crate::jni_bridge;
 
