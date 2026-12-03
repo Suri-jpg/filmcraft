@@ -186,7 +186,8 @@ pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnS
     ticket: jlong,
     local_paths: JObjectArray<'_>,
 ) {
-    let Some(files) = shell::hub().files() else { return };
+    let hub = shell::hub();
+    let Some(files) = hub.files() else { return };
     let count = env.get_array_length(&local_paths).unwrap_or(0).max(0);
     let mut paths = Vec::with_capacity(count as usize);
     for idx in 0..count {
@@ -206,7 +207,8 @@ pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnS
     ticket: jlong,
     local_path: JString<'_>,
 ) {
-    let Some(files) = shell::hub().files() else { return };
+    let hub = shell::hub();
+    let Some(files) = hub.files() else { return };
     let Ok(path_s) = env.get_string(&local_path) else { return };
     files.on_saf_saved(ticket as u64, path_s.into());
 }

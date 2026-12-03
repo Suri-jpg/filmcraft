@@ -141,7 +141,7 @@ impl eframe::App for AndroidShell {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.app.ui(ui, frame);
-        let wants_ime = ui.ctx().wants_keyboard_input();
+        let wants_ime = ui.ctx().egui_wants_keyboard_input();
         if wants_ime != self.ime_open {
             self.ime_open = wants_ime;
             jni_bridge::set_soft_keyboard_visible(wants_ime);
