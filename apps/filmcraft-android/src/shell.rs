@@ -109,7 +109,7 @@ pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
             app.ui.touch_mods.visible = true;
             app.hooks.run_dialog = Some(Box::new(move |dialog| files.run_dialog(dialog)));
             app.hooks.clipboard_text = Some(Box::new(jni_bridge::get_clipboard_text));
-            app.hooks.open_url = Some(Box::new(|url| jni_bridge::open_url(url)));
+            app.hooks.open_url = Some(Box::new(jni_bridge::open_url));
 
             Ok(Box::new(AndroidShell { app, hub: Arc::clone(&hub), ime_open: false }))
         }),
