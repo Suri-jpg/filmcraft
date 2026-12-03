@@ -158,7 +158,6 @@ impl AndroidPointers {
             }
             ACTION_HOVER_ENTER | ACTION_HOVER_MOVE => {
                 self.pen_hovering = true;
-                self.cancel_fingers(pos, out);
                 if self.primary.is_none() {
                     out.push(Event::PointerMoved(pos));
                 }
@@ -184,7 +183,7 @@ impl AndroidPointers {
     }
 
     fn handle_finger(&mut self, batch: &MotionBatch, last: MotionSample, pos: Pos2, scale: f32, out: &mut Vec<Event>) {
-        if self.pen.is_some() || self.pen_hovering {
+        if self.pen.is_some() {
             return;
         }
         let id = batch.pointer_id;
