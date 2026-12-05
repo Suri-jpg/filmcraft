@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="ai.storyteller.filmcraft"
-    android:versionCode="1"
-    android:versionName="0.21.0-tablet">
+    package="ai.storyteller.filmcraft.tablet"
+    android:versionCode="2"
+    android:versionName="0.21.1-tablet">
 
     <uses-sdk
         android:minSdkVersion="26"
