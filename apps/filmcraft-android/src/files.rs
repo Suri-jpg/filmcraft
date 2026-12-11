@@ -11,6 +11,7 @@ use filmcraft_ui_egui::native_dialogs::FileDialog;
 pub trait SafBridge: Send + Sync {
     fn launch_open(&self, ticket: u64, multiple: bool, mime_types: &[String]);
     fn launch_save(&self, ticket: u64, file_name: &str, mime_type: &str);
+    fn launch_folder(&self, ticket: u64);
 }
 
 #[derive(Default)]
@@ -19,6 +20,7 @@ pub struct NoopSafBridge;
 impl SafBridge for NoopSafBridge {
     fn launch_open(&self, _ticket: u64, _multiple: bool, _mime_types: &[String]) {}
     fn launch_save(&self, _ticket: u64, _file_name: &str, _mime_type: &str) {}
+    fn launch_folder(&self, _ticket: u64) {}
 }
 
 #[derive(Default)]
@@ -70,7 +72,7 @@ impl AndroidFiles {
                 self.bridge.launch_open(ticket, false, &mimes_for_exts(&exts));
             }
             FileDialog::Folder { .. } => {
-                self.resolve(ticket, Vec::new());
+                self.bridge.launch_folder(ticket);
             }
         }
         rx
@@ -135,7 +137,9 @@ fn ext_to_mime(ext: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AndroidFiles, SafBridge};
+    use filmcraft_ui_egui::native_dialogs::FileDialog;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn saf_dialog_resolves_channel_and_wakes_ui() {
@@ -148,6 +152,7 @@ mod tests {
                 self.opened.lock().unwrap().push((ticket, multiple));
             }
             fn launch_save(&self, _ticket: u64, _file_name: &str, _mime_type: &str) {}
+            fn launch_folder(&self, _ticket: u64) {}
         }
 
         let bridge = Arc::new(MockBridge::default());
@@ -157,8 +162,8 @@ mod tests {
 
         let rx = files.run_dialog(FileDialog::OpenFiles { exts: vec!["mp4".into(), "mov".into()] });
         let ticket = bridge.opened.lock().unwrap()[0].0;
-        files.on_saf_opened(ticket, vec!["/cache/clip.mp4".into()]);
-        assert_eq!(rx.recv().unwrap(), vec!["/cache/clip.mp4".to_string()]);
+        files.on_saf_opened(ticket, vec!["/files/saf_imports/clip.mp4".into()]);
+        assert_eq!(rx.recv().unwrap(), vec!["/files/saf_imports/clip.mp4".to_string()]);
         assert_eq!(*woke.lock().unwrap(), 1);
     }
 }

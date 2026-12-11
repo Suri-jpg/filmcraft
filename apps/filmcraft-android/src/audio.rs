@@ -31,8 +31,9 @@ fn engine() -> &'static Arc<AudioEngine> {
 }
 
 /// Called from `FilmCraftActivity`'s dedicated `AudioTrack` thread via JNI.
-pub fn fill_audio_buffer(out: &mut [f32]) {
+pub fn fill_audio_buffer(out: &mut [f32], playback_head_frames: u64) {
     let eng = engine();
+    eng.played_frames.store(playback_head_frames, Ordering::Relaxed);
     if !eng.playing.load(Ordering::Acquire) {
         out.fill(0.0);
         return;
@@ -40,8 +41,6 @@ pub fn fill_audio_buffer(out: &mut [f32]) {
     let mut guard = eng.fill.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(cb) = guard.as_mut() {
         cb(out, CHANNELS);
-        let frames = (out.len() / CHANNELS) as u64;
-        eng.played_frames.fetch_add(frames, Ordering::Relaxed);
     } else {
         out.fill(0.0);
     }

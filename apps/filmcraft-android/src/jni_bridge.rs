@@ -72,6 +72,29 @@ impl SafBridge for JniSafBridge {
             Ok(())
         });
     }
+
+    fn launch_folder(&self, ticket: u64) {
+        let _ = with_activity(|env, act| {
+            env.call_method(act, "openSafFolderPicker", "(J)V", &[JValue::Long(ticket as jlong)])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        });
+    }
+}
+
+pub fn get_files_dir() -> Option<String> {
+    with_activity(|env, act| {
+        let val = env.call_method(act, "getAppFilesDir", "()Ljava/lang/String;", &[]).map_err(|e| e.to_string())?;
+        let obj = val.l().map_err(|e| e.to_string())?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let jstr = JString::from(obj);
+        let text: String = env.get_string(&jstr).map_err(|e| e.to_string())?.into();
+        Ok(Some(text))
+    })
+    .ok()
+    .flatten()
 }
 
 pub fn set_soft_keyboard_visible(visible: bool) {
@@ -251,13 +274,14 @@ pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeAud
     env: JNIEnv<'_>,
     _class: JClass<'_>,
     out_array: JFloatArray<'_>,
+    playback_head_frames: jlong,
 ) {
     let Ok(len) = env.get_array_length(&out_array) else { return };
     if len <= 0 {
         return;
     }
     let mut buf = vec![0.0_f32; len as usize];
-    crate::audio::fill_audio_buffer(&mut buf);
+    crate::audio::fill_audio_buffer(&mut buf, playback_head_frames.max(0) as u64);
     let _ = env.set_float_array_region(&out_array, 0, &buf);
 }
 

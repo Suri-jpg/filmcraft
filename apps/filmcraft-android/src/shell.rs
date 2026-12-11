@@ -1,10 +1,13 @@
 //! Android `eframe` shell hosting [`FilmcraftApp`].
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
 use egui::{Event, Key, Modifiers};
 use filmcraft_engine::Session;
+use filmcraft_engine::autosave::AutosaveConfig;
 use filmcraft_ui_egui::FilmcraftApp;
 use winit::platform::android::activity::{AndroidApp, AndroidAppWaker};
 
@@ -115,7 +118,15 @@ pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
             let files = Arc::new(AndroidFiles::new(Arc::new(JniSafBridge), Arc::new(move || wake_hub.wake())));
             let _ = hub.files.set(Arc::clone(&files));
 
-            let mut app = FilmcraftApp::new(Session::default());
+            let mut session = Session::default();
+            if let Some(dir) = jni_bridge::get_files_dir() {
+                let cfg = AutosaveConfig::new(PathBuf::from(dir).join("autosave"));
+                if let Err(e) = session.start_autosave(cfg) {
+                    log::warn!("auto-save unavailable: {e}");
+                }
+            }
+
+            let mut app = FilmcraftApp::new(session);
             app.audio = Some(Box::new(crate::audio::AndroidAudioOut::new()));
             app.ui.touch_mods.visible = true;
             app.hooks.run_dialog = Some(Box::new(move |dialog| files.run_dialog(dialog)));
@@ -165,8 +176,8 @@ impl eframe::App for AndroidShell {
             self.ime_open = wants_ime;
             jni_bridge::set_soft_keyboard_visible(wants_ime);
         }
-        if self.hub.pointers.lock().unwrap_or_else(|e| e.into_inner()).has_pending_long_press() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+        if self.hub.pointers.lock().unwrap_or_else(|e| e.into_inner()).has_pending_timer() {
+            ui.ctx().request_repaint_after(Duration::from_millis(20));
         }
     }
 

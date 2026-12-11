@@ -1,7 +1,8 @@
 //! Android tablet stylus (S Pen / USI / MPP) and multi-touch pointer translator for FilmCraft.
 //!
 //! Converts Android `MotionEvent` samples (including 240 Hz historical coalesced points) into
-//! `egui::Event`s with strict palm rejection, barrel button secondary click, and multi-touch.
+//! `egui::Event`s with strict palm rejection, 45 ms tap/pinch disambiguation, barrel/long-press
+//! secondary click, and two-finger pan/zoom.
 
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,8 @@ pub const BUTTON_TERTIARY: i32 = 1 << 2;
 pub const BUTTON_STYLUS_PRIMARY: i32 = 1 << 5;
 
 pub const SAMPLE_STRIDE: usize = 5;
+const TAP_DISAMBIGUATION: Duration = Duration::from_millis(45);
+const LONG_PRESS_DELAY: Duration = Duration::from_millis(450);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionSample {
@@ -51,9 +54,19 @@ pub struct MotionBatch {
 }
 
 pub fn unpack_samples(raw: &[f32]) -> Vec<MotionSample> {
-    raw.chunks_exact(SAMPLE_STRIDE)
-        .map(|c| MotionSample { x_px: c[0], y_px: c[1], pressure: c[2], tilt_rad: c[3], orientation_rad: c[4] })
-        .collect()
+    let mut out = Vec::with_capacity(raw.len() / SAMPLE_STRIDE);
+    let mut i = 0;
+    while i + SAMPLE_STRIDE <= raw.len() {
+        out.push(MotionSample {
+            x_px: raw[i],
+            y_px: raw[i + 1],
+            pressure: raw[i + 2],
+            tilt_rad: raw[i + 3],
+            orientation_rad: raw[i + 4],
+        });
+        i += SAMPLE_STRIDE;
+    }
+    out
 }
 
 #[derive(Default)]
@@ -65,6 +78,8 @@ pub struct AndroidPointers {
     two_finger_active: bool,
     prev_mid: Option<Pos2>,
     prev_dist: Option<f32>,
+    pending_primary: Option<(i32, Pos2, Instant)>,
+    deferred_release: Option<(Pos2, PointerButton)>,
     finger_down: Option<(i32, Pos2, Instant)>,
     long_press_fired: bool,
     primary: Option<i32>,
@@ -76,19 +91,38 @@ impl AndroidPointers {
         self.queued.push(batch);
     }
 
-    pub fn has_pending_long_press(&self) -> bool {
-        self.finger_down.is_some() && !self.long_press_fired
+    pub fn has_pending_timer(&self) -> bool {
+        self.deferred_release.is_some()
+            || self.pending_primary.is_some()
+            || (self.finger_down.is_some() && !self.long_press_fired)
     }
 
     pub fn drain_events(&mut self, pixels_per_point: f32) -> Vec<Event> {
         let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 { pixels_per_point } else { 1.0 };
-        let batches = std::mem::take(&mut self.queued);
         let mut out = Vec::new();
+        if let Some((pos, button)) = self.deferred_release.take() {
+            out.push(Event::PointerButton { pos, button, pressed: false, modifiers: Modifiers::NONE });
+        }
+        let batches = std::mem::take(&mut self.queued);
         for batch in batches {
             self.process_batch(&batch, scale, &mut out);
         }
+        self.check_tap_commit(&mut out);
         self.check_long_press(&mut out);
         out
+    }
+
+    fn check_tap_commit(&mut self, out: &mut Vec<Event>) {
+        let Some((id, start_pos, t0)) = self.pending_primary else {
+            return;
+        };
+        if self.two_finger_active || self.long_press_fired || self.fingers.len() != 1 {
+            return;
+        }
+        if t0.elapsed() >= TAP_DISAMBIGUATION {
+            self.pending_primary = None;
+            self.emit_press(id, start_pos, PointerButton::Primary, out);
+        }
     }
 
     fn check_long_press(&mut self, out: &mut Vec<Event>) {
@@ -98,14 +132,16 @@ impl AndroidPointers {
         if self.long_press_fired || self.two_finger_active || self.fingers.len() != 1 {
             return;
         }
-        if t0.elapsed() < Duration::from_millis(450) {
+        if t0.elapsed() < LONG_PRESS_DELAY {
             return;
         }
         self.long_press_fired = true;
         self.finger_down = None;
+        self.pending_primary = None;
         if self.primary == Some(id) {
             self.emit_release(start_pos, out);
         }
+        out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Cancel, start_pos, None));
         out.push(Event::PointerMoved(start_pos));
         out.push(Event::PointerButton {
             pos: start_pos,
@@ -113,12 +149,7 @@ impl AndroidPointers {
             pressed: true,
             modifiers: Modifiers::NONE,
         });
-        out.push(Event::PointerButton {
-            pos: start_pos,
-            button: PointerButton::Secondary,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        });
+        self.deferred_release = Some((start_pos, PointerButton::Secondary));
     }
 
     fn process_batch(&mut self, batch: &MotionBatch, scale: f32, out: &mut Vec<Event>) {
@@ -200,6 +231,7 @@ impl AndroidPointers {
         self.upsert_finger(id, pos);
         out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Start, pos, force));
         if self.fingers.len() >= 2 {
+            self.pending_primary = None;
             self.finger_down = None;
             self.long_press_fired = false;
             if self.primary.is_some() {
@@ -211,9 +243,11 @@ impl AndroidPointers {
             self.prev_mid = Some(mid);
             self.prev_dist = Some(dist);
         } else if !self.two_finger_active && self.primary.is_none() {
-            self.finger_down = Some((id, pos, Instant::now()));
+            let now = Instant::now();
+            self.pending_primary = Some((id, pos, now));
+            self.finger_down = Some((id, pos, now));
             self.long_press_fired = false;
-            self.emit_press(id, pos, PointerButton::Primary, out);
+            out.push(Event::PointerMoved(pos));
         }
     }
 
@@ -234,14 +268,22 @@ impl AndroidPointers {
             self.emit_two_finger_wheel_and_zoom(out);
             return;
         }
+        if self.long_press_fired {
+            return;
+        }
+        if let Some((pid, start_pos, _)) = self.pending_primary
+            && pid == id
+            && pos.distance(start_pos) > 8.0
+        {
+            self.pending_primary = None;
+            self.finger_down = None;
+            self.emit_press(id, start_pos, PointerButton::Primary, out);
+        }
         if let Some((fid, start_pos, _)) = self.finger_down
             && fid == id
             && pos.distance(start_pos) > 10.0
         {
             self.finger_down = None;
-        }
-        if self.long_press_fired {
-            return;
         }
         for s in batch.samples.iter().take(batch.samples.len().saturating_sub(1)) {
             let pt = Pos2::new(s.x_px / scale, s.y_px / scale);
@@ -258,9 +300,21 @@ impl AndroidPointers {
 
     fn on_finger_up(&mut self, action: i32, id: i32, pos: Pos2, force: Option<f32>, out: &mut Vec<Event>) {
         let phase = if action == ACTION_CANCEL { TouchPhase::Cancel } else { TouchPhase::End };
+        let was_long_press = self.long_press_fired;
         if let Some(idx) = self.fingers.iter().position(|(f, _)| *f == id) {
             self.fingers.remove(idx);
-            out.push(touch_ev(FINGER_DEVICE, id, phase, pos, force));
+            if !was_long_press {
+                out.push(touch_ev(FINGER_DEVICE, id, phase, pos, force));
+            }
+        }
+        if !was_long_press && let Some((pid, start_pos, _)) = self.pending_primary.filter(|(p, _, _)| *p == id) {
+            self.pending_primary = None;
+            if action != ACTION_CANCEL {
+                self.emit_press(pid, start_pos, PointerButton::Primary, out);
+                self.primary = None;
+                self.button = None;
+                self.deferred_release = Some((pos, PointerButton::Primary));
+            }
         }
         if self.fingers.len() < 2 {
             self.prev_mid = None;
@@ -270,6 +324,7 @@ impl AndroidPointers {
             self.two_finger_active = false;
             self.finger_down = None;
             self.long_press_fired = false;
+            self.pending_primary = None;
         }
         if self.primary == Some(id) {
             self.emit_release(pos, out);
@@ -347,6 +402,9 @@ impl AndroidPointers {
     }
 
     fn cancel_fingers(&mut self, pos: Pos2, out: &mut Vec<Event>) {
+        self.pending_primary = None;
+        self.finger_down = None;
+        self.long_press_fired = false;
         for (id, _) in std::mem::take(&mut self.fingers) {
             out.push(touch_ev(FINGER_DEVICE, id, TouchPhase::Cancel, pos, None));
             if self.primary == Some(id) {
@@ -386,7 +444,12 @@ fn touch_ev(device: TouchDeviceId, id: i32, phase: TouchPhase, pos: Pos2, force:
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ACTION_DOWN, ACTION_MOVE, ACTION_POINTER_DOWN, ACTION_UP, AndroidPointers, BUTTON_STYLUS_PRIMARY, FINGER_DEVICE,
+        LONG_PRESS_DELAY, MotionBatch, MotionSample, TOOL_TYPE_FINGER, TOOL_TYPE_STYLUS,
+    };
+    use egui::{Event, PointerButton, TouchPhase};
+    use std::time::{Duration, Instant};
 
     fn sample(x: f32, y: f32, pressure: f32) -> MotionSample {
         MotionSample { x_px: x, y_px: y, pressure, tilt_rad: 0.0, orientation_rad: 0.0 }
@@ -426,7 +489,8 @@ mod tests {
             buttons: 0,
             samples: vec![sample(100.0, 200.0, 1.0)],
         });
-        ptrs.drain_events(1.0);
+        let down_evs = ptrs.drain_events(1.0);
+        assert!(!down_evs.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })));
 
         ptrs.push_batch(MotionBatch {
             action: ACTION_POINTER_DOWN,
@@ -435,9 +499,8 @@ mod tests {
             buttons: 0,
             samples: vec![sample(200.0, 200.0, 1.0)],
         });
-        let down_evs = ptrs.drain_events(1.0);
-        assert!(down_evs.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. })));
-        assert!(down_evs.iter().any(|e| matches!(e, Event::PointerGone)));
+        let pinch_evs = ptrs.drain_events(1.0);
+        assert!(!pinch_evs.iter().any(|e| matches!(e, Event::PointerButton { .. })));
 
         ptrs.push_batch(MotionBatch {
             action: ACTION_MOVE,
@@ -457,5 +520,60 @@ mod tests {
         assert!(!move_evs.iter().any(|e| matches!(e, Event::PointerMoved(_))));
         assert!(move_evs.iter().any(|e| matches!(e, Event::MouseWheel { delta, .. } if delta.y < 0.0)));
         assert!(move_evs.iter().any(|e| matches!(e, Event::Zoom(z) if *z > 1.0)));
+    }
+
+    #[test]
+    fn fast_tap_emits_press_then_deferred_release_next_frame() {
+        let mut ptrs = AndroidPointers::default();
+        ptrs.push_batch(MotionBatch {
+            action: ACTION_DOWN,
+            pointer_id: 1,
+            tool_type: TOOL_TYPE_FINGER,
+            buttons: 0,
+            samples: vec![sample(50.0, 60.0, 1.0)],
+        });
+        ptrs.drain_events(1.0);
+        ptrs.push_batch(MotionBatch {
+            action: ACTION_UP,
+            pointer_id: 1,
+            tool_type: TOOL_TYPE_FINGER,
+            buttons: 0,
+            samples: vec![sample(50.0, 60.0, 0.0)],
+        });
+        let ev_up = ptrs.drain_events(1.0);
+        assert!(ev_up.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: true, .. })));
+        assert!(!ev_up.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. })));
+
+        let ev_next = ptrs.drain_events(1.0);
+        assert!(ev_next.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. })));
+    }
+
+    #[test]
+    fn long_press_emits_secondary_and_swallows_finger_lift() {
+        let mut ptrs = AndroidPointers::default();
+        ptrs.push_batch(MotionBatch {
+            action: ACTION_DOWN,
+            pointer_id: 1,
+            tool_type: TOOL_TYPE_FINGER,
+            buttons: 0,
+            samples: vec![sample(120.0, 140.0, 1.0)],
+        });
+        ptrs.drain_events(1.0);
+        if let Some((_, _, t0)) = &mut ptrs.finger_down {
+            *t0 = Instant::now() - (LONG_PRESS_DELAY + Duration::from_millis(10));
+        }
+        let lp_evs = ptrs.drain_events(1.0);
+        assert!(lp_evs.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. })));
+
+        ptrs.push_batch(MotionBatch {
+            action: ACTION_UP,
+            pointer_id: 1,
+            tool_type: TOOL_TYPE_FINGER,
+            buttons: 0,
+            samples: vec![sample(120.0, 140.0, 0.0)],
+        });
+        let lift_evs = ptrs.drain_events(1.0);
+        assert!(lift_evs.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: false, .. })));
+        assert!(!lift_evs.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::End, .. })));
     }
 }
