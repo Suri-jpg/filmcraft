@@ -18,7 +18,7 @@ use crate::stylus::{AndroidPointers, MotionBatch};
 pub struct ShellHub {
     pointers: Mutex<AndroidPointers>,
     ime_events: Mutex<Vec<Event>>,
-    files: OnceLock<Arc<AndroidFiles>>,
+    files: Mutex<Option<Arc<AndroidFiles>>>,
     ctx: Mutex<Option<egui::Context>>,
     waker: Mutex<Option<AndroidAppWaker>>,
     safe_area_px: Mutex<[f32; 4]>,
@@ -31,7 +31,7 @@ pub fn hub() -> Arc<ShellHub> {
         Arc::new(ShellHub {
             pointers: Mutex::new(AndroidPointers::default()),
             ime_events: Mutex::new(Vec::new()),
-            files: OnceLock::new(),
+            files: Mutex::new(None),
             ctx: Mutex::new(None),
             waker: Mutex::new(None),
             safe_area_px: Mutex::new([0.0; 4]),
@@ -40,7 +40,9 @@ pub fn hub() -> Arc<ShellHub> {
 }
 
 impl ShellHub {
-    pub fn set_waker(&self, waker: AndroidAppWaker) {
+    pub fn reset_for_relaunch(&self, waker: AndroidAppWaker) {
+        self.ime_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.pointers.lock().unwrap_or_else(|e| e.into_inner()) = AndroidPointers::default();
         *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
     }
 
@@ -70,6 +72,14 @@ impl ShellHub {
             return;
         };
         let modifiers = android_meta_to_modifiers(meta_state);
+        if pressed
+            && key == Key::V
+            && modifiers.ctrl
+            && let Some(text) = jni_bridge::get_clipboard_text()
+            && !text.is_empty()
+        {
+            self.ime_events.lock().unwrap_or_else(|e| e.into_inner()).push(Event::Paste(text));
+        }
         self.ime_events.lock().unwrap_or_else(|e| e.into_inner()).push(Event::Key {
             key,
             physical_key: Some(key),
@@ -80,8 +90,12 @@ impl ShellHub {
         self.wake();
     }
 
-    pub fn files(&self) -> Option<&Arc<AndroidFiles>> {
-        self.files.get()
+    pub fn set_files(&self, files: Arc<AndroidFiles>) {
+        *self.files.lock().unwrap_or_else(|e| e.into_inner()) = Some(files);
+    }
+
+    pub fn files(&self) -> Option<Arc<AndroidFiles>> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_safe_area_insets(&self, insets_px: [f32; 4]) {
@@ -92,7 +106,7 @@ impl ShellHub {
 
 pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
     let hub = hub();
-    hub.set_waker(android_app.create_waker());
+    hub.reset_for_relaunch(android_app.create_waker());
 
     let mut wgpu_options = WgpuConfiguration::default();
     if let WgpuSetup::CreateNew(create) = &mut wgpu_options.wgpu_setup {
@@ -116,7 +130,7 @@ pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
 
             let wake_hub = Arc::clone(&hub);
             let files = Arc::new(AndroidFiles::new(Arc::new(JniSafBridge), Arc::new(move || wake_hub.wake())));
-            let _ = hub.files.set(Arc::clone(&files));
+            hub.set_files(Arc::clone(&files));
 
             let mut session = Session::default();
             if let Some(dir) = jni_bridge::get_files_dir() {
@@ -171,7 +185,16 @@ impl eframe::App for AndroidShell {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.app.ui(ui, frame);
-        let wants_ime = ui.ctx().output(|o| o.ime.is_some());
+        let (wants_ime, copied) = ui.ctx().output(|o| {
+            let copied = o.commands.iter().find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
+            (o.ime.is_some(), copied)
+        });
+        if let Some(text) = copied {
+            let _ = jni_bridge::set_clipboard_text(&text);
+        }
         if wants_ime != self.ime_open {
             self.ime_open = wants_ime;
             jni_bridge::set_soft_keyboard_visible(wants_ime);
