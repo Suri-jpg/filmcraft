@@ -95,7 +95,7 @@ jobs:
             echo ""
             echo ""
             echo "---"
-            echo "Instale o arquivo `FilmCraft-v1.${{ github.run_number }}.apk` diretamente no seu tablet Android."
+            echo "Instale o arquivo **FilmCraft-v1.${{ github.run_number }}.apk** diretamente no seu tablet Android."
           } > RELEASE_NOTES.md
 
       - name: Upload FilmCraft APK artifact
