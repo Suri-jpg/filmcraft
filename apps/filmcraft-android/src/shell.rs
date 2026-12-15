@@ -24,6 +24,8 @@ pub struct ShellHub {
     waker: Mutex<Option<AndroidAppWaker>>,
     safe_area_px: Mutex<[f32; 4]>,
     hardware_keyboard: AtomicBool,
+    incoming_files: Mutex<Vec<Vec<String>>>,
+    pause_flush: AtomicBool,
 }
 
 static HUB: OnceLock<Arc<ShellHub>> = OnceLock::new();
@@ -38,6 +40,8 @@ pub fn hub() -> Arc<ShellHub> {
             waker: Mutex::new(None),
             safe_area_px: Mutex::new([0.0; 4]),
             hardware_keyboard: AtomicBool::new(false),
+            incoming_files: Mutex::new(Vec::new()),
+            pause_flush: AtomicBool::new(false),
         })
     }))
 }
@@ -114,6 +118,26 @@ impl ShellHub {
     pub fn hardware_keyboard(&self) -> bool {
         self.hardware_keyboard.load(Ordering::Relaxed)
     }
+
+    pub fn push_incoming_files(&self, paths: Vec<String>) {
+        if !paths.is_empty() {
+            self.incoming_files.lock().unwrap_or_else(|e| e.into_inner()).push(paths);
+            self.wake();
+        }
+    }
+
+    pub fn take_incoming_files(&self) -> Vec<Vec<String>> {
+        std::mem::take(&mut *self.incoming_files.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn request_pause_flush(&self) {
+        self.pause_flush.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub fn take_pause_flush(&self) -> bool {
+        self.pause_flush.swap(false, Ordering::Relaxed)
+    }
 }
 
 pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
@@ -145,16 +169,21 @@ pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
             hub.set_files(Arc::clone(&files));
 
             let mut session = Session::default();
-            if let Some(dir) = jni_bridge::get_files_dir() {
-                let cfg = AutosaveConfig::new(PathBuf::from(dir).join("autosave"));
+            let files_dir = jni_bridge::get_files_dir().map(PathBuf::from);
+            if let Some(ref dir) = files_dir {
+                let cfg = AutosaveConfig::new(dir.join("autosave"));
                 if let Err(e) = session.start_autosave(cfg) {
                     log::warn!("auto-save unavailable: {e}");
                 }
             }
+            let prefs_path = files_dir.map(|d| d.join("touch_modifiers.cfg"));
 
             let mut app = FilmcraftApp::new(session);
             app.audio = Some(Box::new(crate::audio::AndroidAudioOut::new()));
             app.ui.touch_mods.visible = true;
+            if let Some(ref p) = prefs_path {
+                app.ui.touch_mods.load_prefs(p);
+            }
             app.ui.touch_mods.set_hardware_keyboard(hub.hardware_keyboard());
             if app.ui.workspace == "Editing" {
                 app.ui.workspace = "Tablet".into();
@@ -164,7 +193,7 @@ pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
             app.hooks.clipboard_text = Some(Box::new(jni_bridge::get_clipboard_text));
             app.hooks.open_url = Some(Box::new(jni_bridge::open_url));
 
-            Ok(Box::new(AndroidShell { app, hub: Arc::clone(&hub), ime_open: false }))
+            Ok(Box::new(AndroidShell { app, hub: Arc::clone(&hub), ime_open: false, keep_screen_on: false, prefs_path }))
         }),
     )
     .map_err(|e| format!("eframe android error: {e}"))
@@ -174,10 +203,36 @@ struct AndroidShell {
     app: FilmcraftApp,
     hub: Arc<ShellHub>,
     ime_open: bool,
+    keep_screen_on: bool,
+    prefs_path: Option<PathBuf>,
 }
 
 impl eframe::App for AndroidShell {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        for paths in self.hub.take_incoming_files() {
+            let (projects, media): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| p.to_ascii_lowercase().ends_with(".fcproj"));
+            if let Some(p) = projects.last()
+                && let Err(e) = self.app.session.execute("file.open", serde_json::json!({"path": p}))
+            {
+                self.app.ui.status = e.to_string();
+            }
+            if !media.is_empty()
+                && let Err(e) = self.app.session.execute("mediaBrowser.import", serde_json::json!({"paths": media, "imageSequence": false}))
+            {
+                self.app.ui.status = e.to_string();
+            }
+        }
+        if self.hub.take_pause_flush() {
+            if let Some(ref p) = self.prefs_path {
+                self.app.ui.touch_mods.save_prefs(p);
+            }
+            self.app.session.poll_persistence();
+        }
+        let rendering = self.app.session.jobs.iter().any(|j| !j.progress.finished.load(Ordering::Relaxed));
+        if rendering != self.keep_screen_on {
+            self.keep_screen_on = rendering;
+            jni_bridge::set_keep_screen_on(rendering);
+        }
         self.app.logic(ctx, frame);
     }
 
@@ -191,8 +246,20 @@ impl eframe::App for AndroidShell {
             right: r / scale,
             bottom: b / scale,
         }));
-        let mut ptr_events = self.hub.pointers.lock().unwrap_or_else(|e| e.into_inner()).drain_events(ppp);
+        let (mut ptr_events, radial_pos, ptr_haptics) = {
+            let mut p = self.hub.pointers.lock().unwrap_or_else(|e| e.into_inner());
+            let evs = p.drain_events(ppp);
+            let rad = p.take_radial_trigger();
+            let haps = p.take_haptics();
+            (evs, rad, haps)
+        };
         raw.events.append(&mut ptr_events);
+        if let Some(pos) = radial_pos {
+            self.app.ui.touch_mods.toggle_radial(pos);
+        }
+        for kind in ptr_haptics {
+            jni_bridge::perform_haptic(kind);
+        }
         let mut ime = self.hub.ime_events.lock().unwrap_or_else(|e| e.into_inner());
         raw.events.append(&mut *ime);
         drop(ime);
@@ -202,8 +269,16 @@ impl eframe::App for AndroidShell {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        apply_tablet_ergonomics(ui.ctx());
+        apply_tablet_ergonomics(ui.ctx(), &mut self.app.ui.touch_mods);
         self.app.ui(ui, frame);
+        for kind in self.app.ui.touch_mods.take_haptics() {
+            jni_bridge::perform_haptic(kind);
+        }
+        if self.app.ui.touch_mods.dirty
+            && let Some(ref p) = self.prefs_path
+        {
+            self.app.ui.touch_mods.save_prefs(p);
+        }
         let (wants_ime, copied) = ui.ctx().output(|o| {
             let copied = o.commands.iter().find_map(|cmd| match cmd {
                 egui::OutputCommand::CopyText(text) => Some(text.clone()),
@@ -228,14 +303,16 @@ impl eframe::App for AndroidShell {
     }
 }
 
-fn apply_tablet_ergonomics(ctx: &egui::Context) {
+fn apply_tablet_ergonomics(ctx: &egui::Context, touch_mods: &mut filmcraft_ui_egui::touch_modifiers::TouchModifiersState) {
+    let narrow = ctx.content_rect().width() < 860.0;
+    touch_mods.compact = narrow;
     ctx.all_styles_mut(|s| {
         s.interaction.selectable_labels = false;
         s.interaction.resize_grab_radius_side = 12.0;
         s.interaction.resize_grab_radius_corner = 16.0;
-        s.spacing.interact_size.y = s.spacing.interact_size.y.max(28.0);
-        s.spacing.scroll.bar_width = 12.0;
-        s.spacing.scroll.floating_width = 10.0;
+        s.spacing.interact_size.y = s.spacing.interact_size.y.max(if narrow { 25.0 } else { 28.0 });
+        s.spacing.scroll.bar_width = if narrow { 10.0 } else { 12.0 };
+        s.spacing.scroll.floating_width = if narrow { 8.0 } else { 10.0 };
     });
 }
 
