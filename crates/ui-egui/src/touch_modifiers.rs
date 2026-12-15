@@ -94,6 +94,7 @@ pub struct TouchModifiersState {
     shift_down_at: Option<Instant>,
     alt_down_at: Option<Instant>,
     ctrl_down_at: Option<Instant>,
+    was_virtual_mods: Modifiers,
 }
 
 impl Default for TouchModifiersState {
@@ -113,6 +114,7 @@ impl Default for TouchModifiersState {
             shift_down_at: None,
             alt_down_at: None,
             ctrl_down_at: None,
+            was_virtual_mods: Modifiers::NONE,
         }
     }
 }
@@ -165,19 +167,27 @@ impl TouchModifiersState {
     }
 
     pub fn apply_to_raw_input(&mut self, raw: &mut egui::RawInput) {
+        let mods = self.active_modifiers();
         if !self.is_shown() {
             self.queued_actions.clear();
+            if self.was_virtual_mods != Modifiers::NONE {
+                raw.events.push(Event::ModifiersChanged(Modifiers::NONE));
+                self.was_virtual_mods = Modifiers::NONE;
+            }
             return;
         }
-        let mods = self.active_modifiers();
+        let mut saw_mod_event = false;
         if mods.any() {
-            raw.modifiers.alt |= mods.alt;
-            raw.modifiers.ctrl |= mods.ctrl;
-            raw.modifiers.shift |= mods.shift;
-            raw.modifiers.mac_cmd |= mods.mac_cmd;
-            raw.modifiers.command |= mods.command;
             for ev in &mut raw.events {
                 match ev {
+                    Event::ModifiersChanged(m) => {
+                        m.alt |= mods.alt;
+                        m.ctrl |= mods.ctrl;
+                        m.shift |= mods.shift;
+                        m.mac_cmd |= mods.mac_cmd;
+                        m.command |= mods.command;
+                        saw_mod_event = true;
+                    }
                     Event::PointerButton { modifiers, .. }
                     | Event::Key { modifiers, .. }
                     | Event::MouseWheel { modifiers, .. } => {
@@ -191,13 +201,17 @@ impl TouchModifiersState {
                 }
             }
         }
+        if !saw_mod_event && mods != self.was_virtual_mods {
+            raw.events.push(Event::ModifiersChanged(mods));
+        }
+        self.was_virtual_mods = mods;
         if self.space_held {
             raw.events.push(Event::Key {
                 key: Key::Space,
                 physical_key: Some(Key::Space),
                 pressed: true,
                 repeat: true,
-                modifiers: raw.modifiers,
+                modifiers: mods,
             });
         }
         for action in self.queued_actions.drain(..) {
@@ -343,7 +357,7 @@ pub fn show_floating(app: &mut FilmcraftApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let frame = egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(t.panel_bg.r(), t.panel_bg.g(), t.panel_bg.b(), 238))
-                .stroke(Stroke::new(1.0, t.border))
+                .stroke(Stroke::new(1.0, t.field_border))
                 .corner_radius(CornerRadius::same(10))
                 .shadow(egui::Shadow {
                     offset: [0, 4],
@@ -445,11 +459,11 @@ fn mod_button(ui: &mut Ui, label: &str, slot: ModSlot, t: &Tokens, size: Vec2) -
     let bg = match slot {
         ModSlot::Latched => t.accent,
         ModSlot::Held => t.accent_hover,
-        ModSlot::Off if resp.hovered() => t.hover_bg,
+        ModSlot::Off if resp.hovered() => t.hover,
         ModSlot::Off => t.header_bg,
     };
     let fg = if slot.active() { Color32::WHITE } else { t.text };
-    let border = if slot.active() { t.accent_hover } else { t.border };
+    let border = if slot.active() { t.accent_hover } else { t.field_border };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(6), bg);
     p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Inside);
@@ -466,14 +480,14 @@ fn hold_or_tap_button(ui: &mut Ui, label: &str, held: bool, t: &Tokens, size: Ve
     let bg = if held || down {
         t.accent
     } else if resp.hovered() {
-        t.hover_bg
+        t.hover
     } else {
         t.header_bg
     };
     let fg = if held || down { Color32::WHITE } else { t.text };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(6), bg);
-    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     p.text(rect.center(), Align2::CENTER_CENTER, label, Tokens::semibold(10.5), fg);
     (down, resp.clicked())
 }
@@ -483,14 +497,14 @@ fn action_button(ui: &mut Ui, label: &str, t: &Tokens, size: Vec2) -> bool {
     let bg = if resp.is_pointer_button_down_on() {
         t.accent
     } else if resp.hovered() {
-        t.hover_bg
+        t.hover
     } else {
         t.header_bg
     };
     let fg = if resp.is_pointer_button_down_on() { Color32::WHITE } else { t.text };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(6), bg);
-    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     p.text(rect.center(), Align2::CENTER_CENTER, label, Tokens::semibold(10.5), fg);
     resp.clicked()
 }
@@ -501,13 +515,13 @@ fn dock_button(ui: &mut Ui, mode: TouchDockMode, locked: bool, t: &Tokens, size:
     let bg = if !locked && resp.is_pointer_button_down_on() {
         t.accent
     } else if !locked && resp.hovered() {
-        t.hover_bg
+        t.hover
     } else {
         t.header_bg
     };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(6), bg);
-    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
 
     let icon = Rect::from_center_size(rect.center(), vec2(14.0, 12.0));
     let fg = if locked { t.text_dim.gamma_multiply(0.55) } else { t.text };
@@ -530,12 +544,12 @@ fn lock_button(ui: &mut Ui, locked: bool, t: &Tokens, size: Vec2) -> bool {
     let bg = if locked {
         t.accent
     } else if resp.hovered() {
-        t.hover_bg
+        t.hover
     } else {
         t.header_bg
     };
     let fg = if locked { Color32::WHITE } else { t.text_dim };
-    let border = if locked { t.accent_hover } else { t.border };
+    let border = if locked { t.accent_hover } else { t.field_border };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(6), bg);
     p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Inside);
