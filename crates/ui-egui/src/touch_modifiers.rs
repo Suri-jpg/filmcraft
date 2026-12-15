@@ -126,6 +126,7 @@ pub struct TouchModifiersState {
     pub space_held: bool,
     pub queued_actions: Vec<QueuedAction>,
     pub haptic_requests: Vec<i32>,
+    pub font_folder_requested: bool,
     pub origin: Option<Pos2>,
     pub collapsed: bool,
     pub dirty: bool,
@@ -152,6 +153,7 @@ impl Default for TouchModifiersState {
             space_held: false,
             queued_actions: Vec::new(),
             haptic_requests: Vec::new(),
+            font_folder_requested: false,
             origin: None,
             collapsed: false,
             dirty: false,
@@ -686,6 +688,10 @@ fn draw_controls(state: &mut TouchModifiersState, ui: &mut Ui, t: &Tokens, verti
         }
         if toggle_button(ui, "MENU", state.radial_open, t, t_size) {
             state.toggle_radial(radial_default);
+        }
+        if action_button(ui, "FONT", t, t_size) {
+            state.font_folder_requested = true;
+            state.haptic_requests.push(1);
         }
     };
 
