@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
@@ -21,6 +22,8 @@ import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -71,6 +74,7 @@ public class FilmCraftActivity extends NativeActivity {
     private EditText imeBridge;
     private boolean resettingImeText = false;
     private boolean imeVisible = false;
+    private boolean lastHardwareKeyboard = false;
     private volatile String cachedClipboardText = null;
     private ClipboardManager.OnPrimaryClipChangedListener clipListener;
 
@@ -93,6 +97,7 @@ public class FilmCraftActivity extends NativeActivity {
     private static native void nativeOnSafCancelled(long ticket);
     private static native void nativeAudioFill(float[] buffer, long playbackHeadFrames);
     private static native void nativeOnSafeAreaInsets(int left, int top, int right, int bottom);
+    private static native void nativeOnHardwareKeyboardChanged(boolean connected);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -103,6 +108,40 @@ public class FilmCraftActivity extends NativeActivity {
         installImeBridge();
         applyTabletImmersiveMode();
         initSafSaveSync();
+        updateHardwareKeyboardState(getResources().getConfiguration(), true);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updateHardwareKeyboardState(getResources().getConfiguration(), false);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        updateHardwareKeyboardState(newConfig, false);
+    }
+
+    private void updateHardwareKeyboardState(Configuration cfg, boolean forceNotify) {
+        boolean connected = cfg != null
+                && cfg.keyboard != Configuration.KEYBOARD_NOKEYS
+                && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
+        if (!connected) {
+            for (int devId : InputDevice.getDeviceIds()) {
+                InputDevice dev = InputDevice.getDevice(devId);
+                if (dev != null
+                        && !dev.isVirtual()
+                        && dev.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                    connected = true;
+                    break;
+                }
+            }
+        }
+        if (forceNotify || connected != lastHardwareKeyboard) {
+            lastHardwareKeyboard = connected;
+            nativeOnHardwareKeyboardChanged(connected);
+        }
     }
 
     @Override
@@ -111,6 +150,7 @@ public class FilmCraftActivity extends NativeActivity {
         if (hasFocus) {
             applyTabletImmersiveMode();
             refreshClipboardCacheOnUiThread();
+            updateHardwareKeyboardState(getResources().getConfiguration(), false);
         }
     }
 
@@ -306,6 +346,16 @@ public class FilmCraftActivity extends NativeActivity {
     public boolean dispatchKeyEvent(KeyEvent event) {
         int action = event.getAction();
         int keyCode = event.getKeyCode();
+        if (action == KeyEvent.ACTION_DOWN && event.getDeviceId() != KeyCharacterMap.VIRTUAL_KEYBOARD) {
+            InputDevice dev = event.getDevice();
+            if (dev != null
+                    && !dev.isVirtual()
+                    && dev.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+                    && !lastHardwareKeyboard) {
+                lastHardwareKeyboard = true;
+                nativeOnHardwareKeyboardChanged(true);
+            }
+        }
         if (action == KeyEvent.ACTION_MULTIPLE && event.getCharacters() != null) {
             commitTextWithNewlines(event.getCharacters());
             return true;

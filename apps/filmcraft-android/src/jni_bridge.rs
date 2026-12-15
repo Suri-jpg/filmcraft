@@ -211,6 +211,16 @@ pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnK
     shell::hub().push_key(key_code, pressed != 0, meta_state);
 }
 
+// SAFETY: Called by `FilmCraftActivity` via JNI when an external hardware keyboard connects or disconnects.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnHardwareKeyboardChanged(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    connected: jboolean,
+) {
+    shell::hub().set_hardware_keyboard(connected != 0);
+}
+
 // SAFETY: Called by `FilmCraftActivity` via JNI when SAF open picker returns mirrored local paths.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnSafOpened(

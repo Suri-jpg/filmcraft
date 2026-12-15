@@ -1,367 +1,563 @@
-//! Floating tactile modifier HUD for Android tablet editing without a physical keyboard.
+//! Dockable, lockable on-screen touch modifier bar for tablet editing (Shift, Alt, Ctrl, Space,
+//! Undo, Redo, Esc).
 //!
-//! Each modifier chip (`SHIFT`, `ALT`, `CTRL`, `SPACE`) supports dual-mode input:
-//! - **Press and hold** while dragging/scrubbing on the timeline or monitor, releasing on lift.
-//! - **Quick tap** (< 260 ms without starting an edit gesture) to **latch** or **unlatch**.
+//! Designed for tablets without a physical keyboard:
+//! - Automatically hides and clears virtual modifiers as soon as an external hardware keyboard is
+//!   detected, releasing 100% of the viewport back to the workspace.
+//! - Can be docked as a native application panel on any screen edge (`Bottom`, `Left`, `Right`,
+//!   `Top`) or floated freely (`Floating`), and **locked** in place so it behaves like a permanent
+//!   panel of the app without accidental drags or undocking.
 
-use egui::{Color32, CornerRadius, Event, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
-use serde_json::json;
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Color32, CornerRadius, Event, Key, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 use crate::FilmcraftApp;
+use crate::theme::Tokens;
 
-const TAP_LATCH_MS: f64 = 260.0;
-const CHIP_WIDTH: f32 = 46.0;
-const CHIP_HEIGHT: f32 = 36.0;
-const COLLAPSE_WIDTH: f32 = 30.0;
-const GRIP_WIDTH: f32 = 20.0;
-const DEFAULT_MARGIN: f32 = 16.0;
+const LATCH_TAP_MAX: Duration = Duration::from_millis(260);
+const DOCK_BAR_THICKNESS_H: f32 = 42.0;
+const DOCK_BAR_THICKNESS_V: f32 = 62.0;
+const DOCK_BAR_COLLAPSED: f32 = 26.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum ModSlot {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TouchDockMode {
+    #[default]
+    Bottom,
+    Left,
+    Right,
+    Top,
+    Floating,
+}
+
+impl TouchDockMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Bottom => Self::Left,
+            Self::Left => Self::Right,
+            Self::Right => Self::Top,
+            Self::Top => Self::Floating,
+            Self::Floating => Self::Bottom,
+        }
+    }
+
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Bottom => "Docked: Bottom (tap to move)",
+            Self::Left => "Docked: Left (tap to move)",
+            Self::Right => "Docked: Right (tap to move)",
+            Self::Top => "Docked: Top (tap to move)",
+            Self::Floating => "Floating (tap to dock)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModSlot {
     #[default]
     Off,
-    Held {
-        pressed_at_ms: f64,
-        was_latched: bool,
-        used_in_stroke: bool,
-    },
+    Held,
     Latched,
 }
 
 impl ModSlot {
-    fn active(self) -> bool {
+    pub fn active(self) -> bool {
         !matches!(self, Self::Off)
-    }
-
-    fn latched(self) -> bool {
-        matches!(self, Self::Latched)
-    }
-
-    fn on_press(&mut self, now_ms: f64) {
-        let was_latched = matches!(self, Self::Latched);
-        *self = Self::Held { pressed_at_ms: now_ms, was_latched, used_in_stroke: false };
-    }
-
-    fn note_stroke(&mut self) {
-        if let Self::Held { used_in_stroke, .. } = self {
-            *used_in_stroke = true;
-        }
-    }
-
-    fn on_release(&mut self, now_ms: f64) {
-        let Self::Held { pressed_at_ms, was_latched, used_in_stroke } = *self else {
-            return;
-        };
-        let quick_tap = !used_in_stroke && (now_ms - pressed_at_ms).abs() < TAP_LATCH_MS;
-        *self = if quick_tap && !was_latched { Self::Latched } else { Self::Off };
-    }
-
-    fn clear(&mut self) {
-        *self = Self::Off;
     }
 }
 
-/// Persistent UI state for FilmCraft's floating touch modifier bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedAction {
+    Undo,
+    Redo,
+    Escape,
+    SpaceToggle,
+}
+
 #[derive(Clone, Debug)]
 pub struct TouchModifiersState {
     pub visible: bool,
+    pub dock_mode: TouchDockMode,
+    pub locked: bool,
+    pub hardware_keyboard_connected: bool,
+    pub shift: ModSlot,
+    pub alt: ModSlot,
+    pub ctrl: ModSlot,
+    pub space_held: bool,
+    pub queued_actions: Vec<QueuedAction>,
+    pub origin: Option<Pos2>,
     pub collapsed: bool,
-    pub offset: Option<Vec2>,
-    last_rect: Option<Rect>,
-    shift: ModSlot,
-    alt: ModSlot,
-    ctrl: ModSlot,
-    space: ModSlot,
-    was_space_active: bool,
-    last_physical_mods: Modifiers,
-    was_virtual_mods: Modifiers,
+    shift_down_at: Option<Instant>,
+    alt_down_at: Option<Instant>,
+    ctrl_down_at: Option<Instant>,
 }
 
 impl Default for TouchModifiersState {
     fn default() -> Self {
         Self {
-            visible: cfg!(target_os = "android"),
-            collapsed: false,
-            offset: None,
-            last_rect: None,
+            visible: false,
+            dock_mode: TouchDockMode::Bottom,
+            locked: false,
+            hardware_keyboard_connected: false,
             shift: ModSlot::Off,
             alt: ModSlot::Off,
             ctrl: ModSlot::Off,
-            space: ModSlot::Off,
-            was_space_active: false,
-            last_physical_mods: Modifiers::NONE,
-            was_virtual_mods: Modifiers::NONE,
+            space_held: false,
+            queued_actions: Vec::new(),
+            origin: None,
+            collapsed: false,
+            shift_down_at: None,
+            alt_down_at: None,
+            ctrl_down_at: None,
         }
     }
 }
 
 impl TouchModifiersState {
-    /// Modifiers currently held or latched on the virtual bar.
-    pub fn modifiers(&self) -> Modifiers {
-        let ctrl = self.ctrl.active();
-        Modifiers { alt: self.alt.active(), ctrl, shift: self.shift.active(), mac_cmd: ctrl, command: ctrl }
+    /// Whether the modifier bar should be displayed on screen right now.
+    /// Automatically hides whenever an external physical keyboard is connected.
+    pub fn is_shown(&self) -> bool {
+        self.visible && !self.hardware_keyboard_connected
     }
 
-    /// Clear all latched or held modifier states.
+    /// Update external hardware keyboard presence. When a physical keyboard is detected, all
+    /// virtual modifiers are cleared so nothing sticks during hardware typing.
+    pub fn set_hardware_keyboard(&mut self, connected: bool) {
+        if connected && !self.hardware_keyboard_connected {
+            self.clear_all();
+        }
+        self.hardware_keyboard_connected = connected;
+    }
+
+    /// Cycle dock position (`Bottom -> Left -> Right -> Top -> Floating`) unless locked.
+    pub fn cycle_dock_mode(&mut self) {
+        if !self.locked {
+            self.dock_mode = self.dock_mode.next();
+        }
+    }
+
+    /// Clear all held/latched virtual modifiers.
     pub fn clear_all(&mut self) {
-        self.shift.clear();
-        self.alt.clear();
-        self.ctrl.clear();
-        self.space.clear();
+        self.shift = ModSlot::Off;
+        self.alt = ModSlot::Off;
+        self.ctrl = ModSlot::Off;
+        self.space_held = false;
+        self.shift_down_at = None;
+        self.alt_down_at = None;
+        self.ctrl_down_at = None;
     }
 
-    fn any_active(&self) -> bool {
-        self.shift.active() || self.alt.active() || self.ctrl.active() || self.space.active()
+    pub fn active_modifiers(&self) -> Modifiers {
+        if !self.is_shown() {
+            return Modifiers::NONE;
+        }
+        Modifiers {
+            alt: self.alt.active(),
+            ctrl: self.ctrl.active(),
+            shift: self.shift.active(),
+            mac_cmd: self.ctrl.active(),
+            command: self.ctrl.active(),
+        }
     }
 
-    fn note_strokes(&mut self) {
-        self.shift.note_stroke();
-        self.alt.note_stroke();
-        self.ctrl.note_stroke();
-        self.space.note_stroke();
-    }
-
-    /// Inject virtual modifier states and `Space` transitions into `raw` before `egui` reads it.
     pub fn apply_to_raw_input(&mut self, raw: &mut egui::RawInput) {
-        if !self.visible && !self.was_space_active && !self.any_active() {
+        if !self.is_shown() {
+            self.queued_actions.clear();
             return;
         }
-        let bar_rect = self.last_rect;
-        let outside_press = raw.events.iter().any(|ev| match ev {
-            Event::PointerButton { pos, pressed: true, .. } => !bar_rect.is_some_and(|r| r.contains(*pos)),
-            Event::Touch { pos, phase: egui::TouchPhase::Start, .. } => !bar_rect.is_some_and(|r| r.contains(*pos)),
-            _ => false,
-        });
-        if outside_press {
-            self.note_strokes();
-        }
-
-        let virtual_mods = self.modifiers();
-        let mut saw_mod_event = false;
-        for ev in &mut raw.events {
-            match ev {
-                Event::ModifiersChanged(mods) => {
-                    self.last_physical_mods = *mods;
-                    *mods = merge_modifiers(*mods, virtual_mods);
-                    saw_mod_event = true;
+        let mods = self.active_modifiers();
+        if mods.any() {
+            raw.modifiers.alt |= mods.alt;
+            raw.modifiers.ctrl |= mods.ctrl;
+            raw.modifiers.shift |= mods.shift;
+            raw.modifiers.mac_cmd |= mods.mac_cmd;
+            raw.modifiers.command |= mods.command;
+            for ev in &mut raw.events {
+                match ev {
+                    Event::PointerButton { modifiers, .. }
+                    | Event::Key { modifiers, .. }
+                    | Event::MouseWheel { modifiers, .. } => {
+                        modifiers.alt |= mods.alt;
+                        modifiers.ctrl |= mods.ctrl;
+                        modifiers.shift |= mods.shift;
+                        modifiers.mac_cmd |= mods.mac_cmd;
+                        modifiers.command |= mods.command;
+                    }
+                    _ => {}
                 }
-                Event::PointerButton { modifiers, .. } | Event::Key { modifiers, .. } => {
-                    *modifiers = merge_modifiers(*modifiers, virtual_mods);
-                }
-                _ => {}
             }
         }
-        let merged = merge_modifiers(self.last_physical_mods, virtual_mods);
-        if !saw_mod_event && virtual_mods != self.was_virtual_mods {
-            raw.events.push(Event::ModifiersChanged(merged));
-        }
-        self.was_virtual_mods = virtual_mods;
-
-        let space_now = self.space.active();
-        if space_now != self.was_space_active {
-            self.was_space_active = space_now;
+        if self.space_held {
             raw.events.push(Event::Key {
                 key: Key::Space,
                 physical_key: Some(Key::Space),
-                pressed: space_now,
-                repeat: false,
-                modifiers: merged,
+                pressed: true,
+                repeat: true,
+                modifiers: raw.modifiers,
             });
         }
-    }
-}
-
-fn merge_modifiers(base: Modifiers, virtual_mods: Modifiers) -> Modifiers {
-    Modifiers {
-        alt: base.alt || virtual_mods.alt,
-        ctrl: base.ctrl || virtual_mods.ctrl,
-        shift: base.shift || virtual_mods.shift,
-        mac_cmd: base.mac_cmd || virtual_mods.mac_cmd,
-        command: base.command || virtual_mods.command,
-    }
-}
-
-struct PillColors {
-    bg: Color32,
-    border: Color32,
-    chip_idle: Color32,
-    chip_border: Color32,
-    text: Color32,
-    text_muted: Color32,
-    accent: Color32,
-    accent_text: Color32,
-    divider: Color32,
-}
-
-fn pill_colors(app: &FilmcraftApp) -> PillColors {
-    let t = &app.tokens;
-    if app.ui.dark {
-        PillColors {
-            bg: Color32::from_rgba_unmultiplied(24, 26, 31, 240),
-            border: Color32::from_white_alpha(22),
-            chip_idle: Color32::from_rgba_unmultiplied(42, 45, 52, 224),
-            chip_border: Color32::from_white_alpha(18),
-            text: t.text,
-            text_muted: t.text_dim,
-            accent: t.accent,
-            accent_text: Color32::WHITE,
-            divider: Color32::from_white_alpha(24),
-        }
-    } else {
-        PillColors {
-            bg: Color32::from_rgba_unmultiplied(250, 250, 252, 244),
-            border: Color32::from_black_alpha(24),
-            chip_idle: Color32::from_rgba_unmultiplied(234, 237, 242, 235),
-            chip_border: Color32::from_black_alpha(20),
-            text: t.text,
-            text_muted: t.text_dim,
-            accent: t.accent,
-            accent_text: Color32::WHITE,
-            divider: Color32::from_black_alpha(24),
+        for action in self.queued_actions.drain(..) {
+            match action {
+                QueuedAction::Undo => {
+                    let m = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+                    raw.events.push(Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: true, repeat: false, modifiers: m });
+                    raw.events.push(Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers: m });
+                }
+                QueuedAction::Redo => {
+                    let m = Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE };
+                    raw.events.push(Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: true, repeat: false, modifiers: m });
+                    raw.events.push(Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers: m });
+                }
+                QueuedAction::Escape => {
+                    raw.events.push(Event::Key {
+                        key: Key::Escape,
+                        physical_key: Some(Key::Escape),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    });
+                    raw.events.push(Event::Key {
+                        key: Key::Escape,
+                        physical_key: Some(Key::Escape),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                QueuedAction::SpaceToggle => {
+                    raw.events.push(Event::Key {
+                        key: Key::Space,
+                        physical_key: Some(Key::Space),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    });
+                    raw.events.push(Event::Key {
+                        key: Key::Space,
+                        physical_key: Some(Key::Space),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
         }
     }
+
+    pub fn update_slot(slot: &mut ModSlot, down_at: &mut Option<Instant>, pressed: bool, now: Instant) {
+        if pressed {
+            if down_at.is_none() {
+                *down_at = Some(now);
+                if *slot == ModSlot::Off {
+                    *slot = ModSlot::Held;
+                }
+            }
+        } else if let Some(started) = down_at.take() {
+            let quick_tap = now.saturating_duration_since(started) <= LATCH_TAP_MAX;
+            *slot = match (*slot, quick_tap) {
+                (ModSlot::Latched, true) => ModSlot::Off,
+                (ModSlot::Held, true) => ModSlot::Latched,
+                (ModSlot::Held, false) => ModSlot::Off,
+                (other, _) => other,
+            };
+        }
+    }
 }
 
-/// Show the floating touch modifier bar in the foreground when `visible` is true.
+/// Reserve and draw the modifier bar when docked to a screen edge (`Bottom`, `Left`, `Right`, `Top`).
+/// Returns the remaining `body` rect for the main dock area. When hidden (including when an external
+/// keyboard is connected) or in `Floating` mode, returns `body` untouched.
+pub fn show_docked(app: &mut FilmcraftApp, ui: &mut Ui, body: Rect) -> Rect {
+    if !app.ui.touch_mods.is_shown() || app.ui.touch_mods.dock_mode == TouchDockMode::Floating {
+        return body;
+    }
+    let t = app.tokens;
+    let mode = app.ui.touch_mods.dock_mode;
+    let collapsed = app.ui.touch_mods.collapsed;
+    let (bar_rect, remaining, border_line) = match mode {
+        TouchDockMode::Bottom => {
+            let h = if collapsed { DOCK_BAR_COLLAPSED } else { DOCK_BAR_THICKNESS_H };
+            let bar = Rect::from_min_max(pos2(body.min.x, (body.max.y - h).max(body.min.y)), body.max);
+            let rem = Rect::from_min_max(body.min, pos2(body.max.x, (bar.min.y - 1.0).max(body.min.y)));
+            (bar, rem, [pos2(bar.min.x, bar.min.y), pos2(bar.max.x, bar.min.y)])
+        }
+        TouchDockMode::Top => {
+            let h = if collapsed { DOCK_BAR_COLLAPSED } else { DOCK_BAR_THICKNESS_H };
+            let bar = Rect::from_min_max(body.min, pos2(body.max.x, (body.min.y + h).min(body.max.y)));
+            let rem = Rect::from_min_max(pos2(body.min.x, (bar.max.y + 1.0).min(body.max.y)), body.max);
+            (bar, rem, [pos2(bar.min.x, bar.max.y), pos2(bar.max.x, bar.max.y)])
+        }
+        TouchDockMode::Left => {
+            let w = if collapsed { DOCK_BAR_COLLAPSED } else { DOCK_BAR_THICKNESS_V };
+            let bar = Rect::from_min_max(body.min, pos2((body.min.x + w).min(body.max.x), body.max.y));
+            let rem = Rect::from_min_max(pos2((bar.max.x + 1.0).min(body.max.x), body.min.y), body.max);
+            (bar, rem, [pos2(bar.max.x, bar.min.y), pos2(bar.max.x, bar.max.y)])
+        }
+        TouchDockMode::Right => {
+            let w = if collapsed { DOCK_BAR_COLLAPSED } else { DOCK_BAR_THICKNESS_V };
+            let bar = Rect::from_min_max(pos2((body.max.x - w).max(body.min.x), body.min.y), body.max);
+            let rem = Rect::from_min_max(body.min, pos2((bar.min.x - 1.0).max(body.min.x), body.max.y));
+            (bar, rem, [pos2(bar.min.x, bar.min.y), pos2(bar.min.x, bar.max.y)])
+        }
+        TouchDockMode::Floating => return body,
+    };
+
+    let p = ui.painter();
+    p.rect_filled(bar_rect, 0.0, t.panel_bg);
+    p.line_segment(border_line, Stroke::new(1.0, t.separator));
+
+    let inner = bar_rect.shrink2(vec2(6.0, 4.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt("filmcraft_touch_modifiers_docked"));
+    draw_controls(&mut app.ui.touch_mods, &mut child, &t, mode.is_vertical());
+    remaining
+}
+
+/// Draw the floating modifier bar when in `Floating` mode.
+/// Kept as `show` for compatibility with existing call sites.
 pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    if !app.ui.touch_mods.visible {
-        app.ui.touch_mods.last_rect = None;
+    show_floating(app, ctx);
+}
+
+pub fn show_floating(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if !app.ui.touch_mods.is_shown() || app.ui.touch_mods.dock_mode != TouchDockMode::Floating {
         return;
     }
-    let now_ms = app.now() * 1000.0;
+    let t = app.tokens;
     let screen = ctx.content_rect();
-    let est_size = estimated_size(app.ui.touch_mods.collapsed);
-    let at = resolve_origin(screen, est_size, app.ui.touch_mods.offset);
-    let colors = pill_colors(app);
+    let default_pos = pos2(screen.min.x + 16.0, (screen.max.y - 76.0).max(screen.min.y + 48.0));
+    let origin = app.ui.touch_mods.origin.unwrap_or(default_pos);
+    let clamped = pos2(
+        origin.x.clamp(screen.min.x + 6.0, (screen.max.x - 80.0).max(screen.min.x + 6.0)),
+        origin.y.clamp(screen.min.y + 32.0, (screen.max.y - 46.0).max(screen.min.y + 32.0)),
+    );
+    app.ui.touch_mods.origin = Some(clamped);
 
-    let mut state = app.ui.touch_mods.clone();
-    let mut run_cmd: Option<&'static str> = None;
-    let mut trigger_escape = false;
-    let mut placed_rect: Option<Rect> = None;
-
-    egui::Area::new(egui::Id::unique("filmcraft_touch_modifiers"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(at)
+    egui::Area::new(egui::Id::new("filmcraft_touch_modifiers"))
+        .order(Order::Foreground)
+        .fixed_pos(clamped)
+        .interactable(true)
         .show(ctx, |ui| {
-            let inner = egui::Frame::new()
-                .fill(colors.bg)
-                .stroke(Stroke::new(1.0, colors.border))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::symmetric(6, 5))
-                .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(48) })
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        handle_drag_grip(ui, &mut state, screen, est_size, &colors);
-                        if !state.collapsed {
-                            draw_mod_chip(ui, "SHIFT", &mut state.shift, now_ms, &colors);
-                            draw_mod_chip(ui, "ALT", &mut state.alt, now_ms, &colors);
-                            draw_mod_chip(ui, "CTRL", &mut state.ctrl, now_ms, &colors);
-                            draw_mod_chip(ui, "SPACE", &mut state.space, now_ms, &colors);
-                            draw_hairline(ui, &colors);
-                            if draw_action_chip(ui, "UNDO", &colors) {
-                                run_cmd = Some("edit.undo");
-                            }
-                            if draw_action_chip(ui, "REDO", &colors) {
-                                run_cmd = Some("edit.redo");
-                            }
-                            if draw_action_chip(ui, "ESC", &colors) {
-                                state.clear_all();
-                                trigger_escape = true;
-                            }
-                        }
-                        let glyph = if state.collapsed { ">" } else { "<" };
-                        if draw_collapse_chip(ui, glyph, &colors) {
-                            state.collapsed = !state.collapsed;
-                        }
-                    });
+            let frame = egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(t.panel_bg.r(), t.panel_bg.g(), t.panel_bg.b(), 238))
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(CornerRadius::same(10))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_black_alpha(96),
+                })
+                .inner_margin(egui::Margin::symmetric(8, 6));
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                    let grip_sense = if app.ui.touch_mods.locked { Sense::click() } else { Sense::click_and_drag() };
+                    let (grip_rect, grip) = ui.allocate_exact_size(vec2(16.0, 32.0), grip_sense);
+                    paint_grip(ui, grip_rect, if app.ui.touch_mods.locked { t.accent } else { t.text_dim });
+                    if !app.ui.touch_mods.locked && grip.dragged() {
+                        let d = grip.drag_delta();
+                        let cur = app.ui.touch_mods.origin.unwrap_or(clamped);
+                        app.ui.touch_mods.origin = Some(cur + d);
+                    }
+                    if grip.double_clicked() {
+                        app.ui.touch_mods.collapsed = !app.ui.touch_mods.collapsed;
+                    }
+                    draw_controls(&mut app.ui.touch_mods, ui, &t, false);
                 });
-            placed_rect = Some(inner.response.rect);
+            });
         });
-
-    state.last_rect = placed_rect;
-    app.ui.touch_mods = state;
-    if let Some(cmd) = run_cmd {
-        let _ = app.session.execute(cmd, json!({}));
-    }
-    if trigger_escape {
-        app.playback.playing = false;
-    }
 }
 
-fn estimated_size(collapsed: bool) -> Vec2 {
-    if collapsed { vec2(GRIP_WIDTH + COLLAPSE_WIDTH + 20.0, CHIP_HEIGHT + 10.0) } else { vec2(408.0, CHIP_HEIGHT + 10.0) }
-}
+fn draw_controls(state: &mut TouchModifiersState, ui: &mut Ui, t: &Tokens, vertical: bool) {
+    let now = Instant::now();
+    let mut render_items = |ui: &mut Ui| {
+        if !state.collapsed {
+            let key_size = vec2(48.0, 32.0);
+            let wide_size = if vertical { vec2(48.0, 32.0) } else { vec2(56.0, 32.0) };
 
-fn resolve_origin(bounds: Rect, size: Vec2, offset: Option<Vec2>) -> Pos2 {
-    let default_pos = Pos2::new(bounds.left() + DEFAULT_MARGIN, (bounds.bottom() - size.y - DEFAULT_MARGIN).max(bounds.top() + 8.0));
-    let raw = default_pos + offset.unwrap_or(Vec2::ZERO);
-    let max_x = (bounds.right() - size.x - 8.0).max(bounds.left() + 8.0);
-    let max_y = (bounds.bottom() - size.y - 8.0).max(bounds.top() + 8.0);
-    Pos2::new(raw.x.clamp(bounds.left() + 8.0, max_x), raw.y.clamp(bounds.top() + 8.0, max_y))
-}
+            let shift_down = mod_button(ui, "SHIFT", state.shift, t, key_size);
+            TouchModifiersState::update_slot(&mut state.shift, &mut state.shift_down_at, shift_down, now);
 
-fn handle_drag_grip(ui: &mut Ui, state: &mut TouchModifiersState, bounds: Rect, est_size: Vec2, colors: &PillColors) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(GRIP_WIDTH, CHIP_HEIGHT), Sense::drag());
-    if resp.dragged() {
-        let next = state.offset.unwrap_or(Vec2::ZERO) + resp.drag_delta();
-        let clamped_pos = resolve_origin(bounds, est_size, Some(next));
-        let default_pos = resolve_origin(bounds, est_size, None);
-        state.offset = Some(clamped_pos - default_pos);
-    }
-    let c = if resp.hovered() || resp.dragged() { colors.text } else { colors.text_muted };
-    let cx = rect.center().x;
-    let cy = rect.center().y;
-    for row in [-5.0_f32, 0.0, 5.0] {
-        for col in [-2.5_f32, 2.5] {
-            ui.painter().circle_filled(Pos2::new(cx + col, cy + row), 1.25, c);
+            let alt_down = mod_button(ui, "ALT", state.alt, t, key_size);
+            TouchModifiersState::update_slot(&mut state.alt, &mut state.alt_down_at, alt_down, now);
+
+            let ctrl_down = mod_button(ui, "CTRL", state.ctrl, t, key_size);
+            TouchModifiersState::update_slot(&mut state.ctrl, &mut state.ctrl_down_at, ctrl_down, now);
+
+            let (space_pressed, space_clicked) = hold_or_tap_button(ui, "SPACE", state.space_held, t, wide_size);
+            state.space_held = space_pressed;
+            if space_clicked {
+                state.queued_actions.push(QueuedAction::SpaceToggle);
+            }
+
+            if action_button(ui, "UNDO", t, key_size) {
+                state.queued_actions.push(QueuedAction::Undo);
+            }
+            if action_button(ui, "REDO", t, key_size) {
+                state.queued_actions.push(QueuedAction::Redo);
+            }
+            if action_button(ui, "ESC", t, if vertical { vec2(48.0, 30.0) } else { vec2(42.0, 32.0) }) {
+                state.queued_actions.push(QueuedAction::Escape);
+            }
         }
+
+        let util_size = if vertical { vec2(48.0, 26.0) } else { vec2(30.0, 32.0) };
+        if dock_button(ui, state.dock_mode, state.locked, t, util_size) {
+            state.cycle_dock_mode();
+        }
+        if lock_button(ui, state.locked, t, util_size) {
+            state.locked = !state.locked;
+        }
+        let collapse_label = if state.collapsed { "+" } else { "-" };
+        if action_button(ui, collapse_label, t, if vertical { vec2(48.0, 24.0) } else { vec2(26.0, 32.0) }) {
+            state.collapsed = !state.collapsed;
+        }
+    };
+
+    if vertical {
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
+            render_items(ui);
+        });
+    } else {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+            render_items(ui);
+        });
     }
 }
 
-fn draw_mod_chip(ui: &mut Ui, label: &str, slot: &mut ModSlot, now_ms: f64, colors: &PillColors) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(CHIP_WIDTH, CHIP_HEIGHT), Sense::click_and_drag());
-    if resp.is_pointer_button_down_on() && !matches!(*slot, ModSlot::Held { .. }) {
-        slot.on_press(now_ms);
-    } else if !resp.is_pointer_button_down_on() && matches!(*slot, ModSlot::Held { .. }) {
-        slot.on_release(now_ms);
-    }
-
-    let active = slot.active();
-    let fill = if active { colors.accent } else { colors.chip_idle };
-    let border = if active { colors.accent } else { colors.chip_border };
-    let ink = if active { colors.accent_text } else { colors.text };
-
-    let painter = ui.painter();
-    painter.rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0, border), StrokeKind::Inside);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), ink);
-    if slot.latched() {
-        painter.circle_filled(Pos2::new(rect.center().x, rect.bottom() - 5.0), 1.8, colors.accent_text);
+fn paint_grip(ui: &Ui, rect: Rect, color: Color32) {
+    let p = ui.painter();
+    let cx = rect.center().x;
+    for dy in [-6.0_f32, 0.0, 6.0] {
+        p.circle_filled(pos2(cx - 2.5, rect.center().y + dy), 1.4, color);
+        p.circle_filled(pos2(cx + 2.5, rect.center().y + dy), 1.4, color);
     }
 }
 
-fn draw_action_chip(ui: &mut Ui, label: &str, colors: &PillColors) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(CHIP_WIDTH - 2.0, CHIP_HEIGHT), Sense::click());
-    let fill = if resp.is_pointer_button_down_on() { colors.accent } else { colors.chip_idle };
-    let ink = if resp.is_pointer_button_down_on() { colors.accent_text } else { colors.text };
-    let painter = ui.painter();
-    painter.rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0, colors.chip_border), StrokeKind::Inside);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), ink);
+fn mod_button(ui: &mut Ui, label: &str, slot: ModSlot, t: &Tokens, size: Vec2) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let bg = match slot {
+        ModSlot::Latched => t.accent,
+        ModSlot::Held => t.accent_hover,
+        ModSlot::Off if resp.hovered() => t.hover_bg,
+        ModSlot::Off => t.header_bg,
+    };
+    let fg = if slot.active() { Color32::WHITE } else { t.text };
+    let border = if slot.active() { t.accent_hover } else { t.border };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), bg);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Inside);
+    p.text(rect.center(), Align2::CENTER_CENTER, label, Tokens::semibold(10.5), fg);
+    if slot == ModSlot::Latched {
+        p.circle_filled(pos2(rect.max.x - 5.0, rect.min.y + 5.0), 2.2, Color32::WHITE);
+    }
+    resp.is_pointer_button_down_on()
+}
+
+fn hold_or_tap_button(ui: &mut Ui, label: &str, held: bool, t: &Tokens, size: Vec2) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let down = resp.is_pointer_button_down_on();
+    let bg = if held || down {
+        t.accent
+    } else if resp.hovered() {
+        t.hover_bg
+    } else {
+        t.header_bg
+    };
+    let fg = if held || down { Color32::WHITE } else { t.text };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), bg);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.text(rect.center(), Align2::CENTER_CENTER, label, Tokens::semibold(10.5), fg);
+    (down, resp.clicked())
+}
+
+fn action_button(ui: &mut Ui, label: &str, t: &Tokens, size: Vec2) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if resp.is_pointer_button_down_on() {
+        t.accent
+    } else if resp.hovered() {
+        t.hover_bg
+    } else {
+        t.header_bg
+    };
+    let fg = if resp.is_pointer_button_down_on() { Color32::WHITE } else { t.text };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), bg);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.text(rect.center(), Align2::CENTER_CENTER, label, Tokens::semibold(10.5), fg);
     resp.clicked()
 }
 
-fn draw_collapse_chip(ui: &mut Ui, glyph: &str, colors: &PillColors) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(COLLAPSE_WIDTH, CHIP_HEIGHT), Sense::click());
-    let painter = ui.painter();
-    painter.rect(rect, CornerRadius::same(8), colors.chip_idle, Stroke::new(1.0, colors.chip_border), StrokeKind::Inside);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(12.0), colors.text_muted);
-    resp.clicked()
+fn dock_button(ui: &mut Ui, mode: TouchDockMode, locked: bool, t: &Tokens, size: Vec2) -> bool {
+    let sense = if locked { Sense::hover() } else { Sense::click() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let bg = if !locked && resp.is_pointer_button_down_on() {
+        t.accent
+    } else if !locked && resp.hovered() {
+        t.hover_bg
+    } else {
+        t.header_bg
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), bg);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), StrokeKind::Inside);
+
+    let icon = Rect::from_center_size(rect.center(), vec2(14.0, 12.0));
+    let fg = if locked { t.text_dim.gamma_multiply(0.55) } else { t.text };
+    p.rect_stroke(icon, CornerRadius::same(2), Stroke::new(1.1, fg), StrokeKind::Inside);
+    let bar = match mode {
+        TouchDockMode::Bottom => Rect::from_min_max(pos2(icon.min.x + 1.5, icon.max.y - 4.0), pos2(icon.max.x - 1.5, icon.max.y - 1.5)),
+        TouchDockMode::Top => Rect::from_min_max(pos2(icon.min.x + 1.5, icon.min.y + 1.5), pos2(icon.max.x - 1.5, icon.min.y + 4.0)),
+        TouchDockMode::Left => Rect::from_min_max(pos2(icon.min.x + 1.5, icon.min.y + 1.5), pos2(icon.min.x + 4.5, icon.max.y - 1.5)),
+        TouchDockMode::Right => Rect::from_min_max(pos2(icon.max.x - 4.5, icon.min.y + 1.5), pos2(icon.max.x - 1.5, icon.max.y - 1.5)),
+        TouchDockMode::Floating => Rect::from_center_size(icon.center(), vec2(6.0, 4.0)),
+    };
+    p.rect_filled(bar, CornerRadius::same(1), if locked { fg } else { t.accent });
+    let clicked = !locked && resp.clicked();
+    let _ = resp.on_hover_text(if locked { "Unlock to change dock edge" } else { mode.tooltip() });
+    clicked
 }
 
-fn draw_hairline(ui: &mut Ui, colors: &PillColors) {
-    let (rect, _) = ui.allocate_exact_size(vec2(5.0, CHIP_HEIGHT), Sense::hover());
-    let x = rect.center().x;
-    ui.painter().line_segment([Pos2::new(x, rect.top() + 7.0), Pos2::new(x, rect.bottom() - 7.0)], Stroke::new(1.0, colors.divider));
+fn lock_button(ui: &mut Ui, locked: bool, t: &Tokens, size: Vec2) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if locked {
+        t.accent
+    } else if resp.hovered() {
+        t.hover_bg
+    } else {
+        t.header_bg
+    };
+    let fg = if locked { Color32::WHITE } else { t.text_dim };
+    let border = if locked { t.accent_hover } else { t.border };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), bg);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Inside);
+
+    // Draw a crisp padlock icon so it never depends on platform emoji fonts.
+    let c = rect.center();
+    let body = Rect::from_center_size(pos2(c.x, c.y + 2.5), vec2(10.0, 7.5));
+    p.rect_filled(body, CornerRadius::same(1), fg);
+    let shackle_top = c.y - 5.0;
+    let shackle_left = c.x - 3.0;
+    let shackle_right = c.x + 3.0;
+    let stroke = Stroke::new(1.4, fg);
+    p.line_segment([pos2(shackle_left, body.min.y), pos2(shackle_left, shackle_top + 1.5)], stroke);
+    p.line_segment([pos2(shackle_left, shackle_top + 1.5), pos2(shackle_right, shackle_top + 1.5)], stroke);
+    if locked {
+        p.line_segment([pos2(shackle_right, shackle_top + 1.5), pos2(shackle_right, body.min.y)], stroke);
+    } else {
+        p.line_segment([pos2(shackle_right, shackle_top + 1.5), pos2(shackle_right, shackle_top + 3.5)], stroke);
+    }
+    let clicked = resp.clicked();
+    let _ = resp.on_hover_text(if locked { "Panel locked (tap to unlock)" } else { "Lock panel in place" });
+    clicked
 }
 
 #[cfg(test)]
@@ -369,50 +565,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quick_tap_latches_and_second_tap_unlatches() {
+    fn hold_sets_modifier_while_pressed_and_releases_on_up() {
         let mut slot = ModSlot::Off;
-        slot.on_press(1000.0);
-        assert!(slot.active());
-        slot.on_release(1100.0);
-        assert!(slot.latched());
-
-        slot.on_press(1300.0);
-        slot.on_release(1400.0);
-        assert!(!slot.active());
+        let mut down_at = None;
+        let t0 = Instant::now();
+        TouchModifiersState::update_slot(&mut slot, &mut down_at, true, t0);
+        assert_eq!(slot, ModSlot::Held);
+        TouchModifiersState::update_slot(&mut slot, &mut down_at, false, t0 + Duration::from_millis(500));
+        assert_eq!(slot, ModSlot::Off);
     }
 
     #[test]
-    fn hold_used_during_stroke_releases_without_latching() {
+    fn quick_tap_latches_until_tapped_again() {
         let mut slot = ModSlot::Off;
-        slot.on_press(1000.0);
-        slot.note_stroke();
-        slot.on_release(1050.0);
-        assert!(!slot.active());
-        assert!(!slot.latched());
+        let mut down_at = None;
+        let t0 = Instant::now();
+        TouchModifiersState::update_slot(&mut slot, &mut down_at, true, t0);
+        TouchModifiersState::update_slot(&mut slot, &mut down_at, false, t0 + Duration::from_millis(80));
+        assert_eq!(slot, ModSlot::Latched);
+
+        let t1 = t0 + Duration::from_millis(400);
+        TouchModifiersState::update_slot(&mut slot, &mut down_at, true, t1);
+        TouchModifiersState::update_slot(&mut slot, &mut down_at, false, t1 + Duration::from_millis(60));
+        assert_eq!(slot, ModSlot::Off);
     }
 
     #[test]
-    fn raw_input_injects_modifiers_and_space_key_transitions() {
+    fn queued_undo_and_redo_emit_matching_key_events() {
         let mut state = TouchModifiersState { visible: true, ..Default::default() };
-        state.shift = ModSlot::Latched;
-        state.ctrl = ModSlot::Latched;
-        state.space = ModSlot::Latched;
-
+        state.queued_actions.push(QueuedAction::Undo);
+        state.queued_actions.push(QueuedAction::Redo);
         let mut raw = egui::RawInput::default();
         state.apply_to_raw_input(&mut raw);
-        assert!(raw.events.iter().any(|e| matches!(
-            e,
-            Event::ModifiersChanged(m) if m.shift && m.ctrl && m.command
-        )));
-        assert!(raw.events.iter().any(|e| matches!(e, Event::Key { key: Key::Space, pressed: true, .. })));
+        let pressed_keys: Vec<(Key, bool, bool)> = raw
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Key { key, pressed: true, modifiers, .. } => Some((*key, modifiers.ctrl, modifiers.shift)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pressed_keys, vec![(Key::Z, true, false), (Key::Z, true, true)]);
+    }
 
-        state.clear_all();
-        let mut raw_release = egui::RawInput::default();
-        state.apply_to_raw_input(&mut raw_release);
-        assert!(raw_release.events.iter().any(|e| matches!(
-            e,
-            Event::ModifiersChanged(m) if !m.shift && !m.ctrl
-        )));
-        assert!(raw_release.events.iter().any(|e| matches!(e, Event::Key { key: Key::Space, pressed: false, .. })));
+    #[test]
+    fn hardware_keyboard_hides_bar_and_clears_latched_modifiers() {
+        let mut state = TouchModifiersState { visible: true, shift: ModSlot::Latched, ctrl: ModSlot::Held, ..Default::default() };
+        assert!(state.is_shown());
+        state.set_hardware_keyboard(true);
+        assert!(!state.is_shown());
+        assert_eq!(state.shift, ModSlot::Off);
+        assert_eq!(state.ctrl, ModSlot::Off);
+        assert_eq!(state.active_modifiers(), Modifiers::NONE);
+
+        state.set_hardware_keyboard(false);
+        assert!(state.is_shown());
+    }
+
+    #[test]
+    fn dock_mode_cycles_when_unlocked_and_stays_fixed_when_locked() {
+        let mut state = TouchModifiersState::default();
+        assert_eq!(state.dock_mode, TouchDockMode::Bottom);
+        state.cycle_dock_mode();
+        assert_eq!(state.dock_mode, TouchDockMode::Left);
+        state.locked = true;
+        state.cycle_dock_mode();
+        assert_eq!(state.dock_mode, TouchDockMode::Left);
     }
 }

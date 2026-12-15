@@ -253,6 +253,7 @@ fn hot_number_display(ui: &mut Ui, id: egui::Id, value: f64, options: HotNumberO
         if (nv - value).abs() > f64::EPSILON {
             out = Some(nv);
         }
+        paint_scrub_pill(ui, id, out.unwrap_or(value), decimals, suffix, mult, rect, t);
     }
     if resp.clicked() {
         ui.data_mut(|d| {
@@ -262,6 +263,34 @@ fn hot_number_display(ui: &mut Ui, id: egui::Id, value: f64, options: HotNumberO
         ui.ctx().request_repaint();
     }
     (resp, out)
+}
+
+/// Floating high-contrast value readout shown above the pointer while scrubbing a hot number,
+/// so a finger or stylus never hides the live numeric value on touch screens.
+fn paint_scrub_pill(ui: &Ui, id: egui::Id, value: f64, decimals: usize, suffix: &str, mult: f64, fallback_rect: Rect, t: &Tokens) {
+    let badge = if mult > 1.5 {
+        " ×10"
+    } else if mult < 0.5 {
+        " ×0.1"
+    } else {
+        ""
+    };
+    let label = format!("{value:.decimals$}{suffix}{badge}");
+    let layer = egui::LayerId::new(egui::Order::Tooltip, id.with("scrub-pill"));
+    let painter = ui.ctx().layer_painter(layer);
+    let galley = painter.layout_no_wrap(label, Tokens::semibold(12.5), Color32::WHITE);
+    let pad = vec2(10.0, 5.0);
+    let size = galley.size() + pad * 2.0;
+    let pointer = ui.ctx().pointer_latest_pos().unwrap_or_else(|| fallback_rect.center());
+    let screen = ui.ctx().content_rect();
+    let cx = pointer.x.clamp(screen.min.x + size.x * 0.5 + 6.0, (screen.max.x - size.x * 0.5 - 6.0).max(screen.min.x + size.x * 0.5 + 6.0));
+    let cy = (pointer.y - 42.0).clamp(screen.min.y + size.y * 0.5 + 6.0, (screen.max.y - size.y * 0.5 - 6.0).max(screen.min.y + size.y * 0.5 + 6.0));
+    let pill = Rect::from_center_size(pos2(cx, cy), size);
+    let shadow = pill.translate(vec2(0.0, 2.0)).expand(1.5);
+    painter.rect_filled(shadow, egui::CornerRadius::same(7), Color32::from_black_alpha(90));
+    painter.rect_filled(pill, egui::CornerRadius::same(6), t.panel_bg);
+    painter.rect_stroke(pill, egui::CornerRadius::same(6), Stroke::new(1.2, t.accent), egui::StrokeKind::Inside);
+    painter.galley(pill.min + pad, galley, Color32::WHITE);
 }
 
 /// Drag sensitivity: Shift ×10, Command ×0.1, otherwise ×1. Typed values are unaffected.

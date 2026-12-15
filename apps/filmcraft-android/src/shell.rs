@@ -1,6 +1,7 @@
 //! Android `eframe` shell hosting [`FilmcraftApp`].
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ pub struct ShellHub {
     ctx: Mutex<Option<egui::Context>>,
     waker: Mutex<Option<AndroidAppWaker>>,
     safe_area_px: Mutex<[f32; 4]>,
+    hardware_keyboard: AtomicBool,
 }
 
 static HUB: OnceLock<Arc<ShellHub>> = OnceLock::new();
@@ -35,6 +37,7 @@ pub fn hub() -> Arc<ShellHub> {
             ctx: Mutex::new(None),
             waker: Mutex::new(None),
             safe_area_px: Mutex::new([0.0; 4]),
+            hardware_keyboard: AtomicBool::new(false),
         })
     }))
 }
@@ -102,6 +105,15 @@ impl ShellHub {
         *self.safe_area_px.lock().unwrap_or_else(|e| e.into_inner()) = insets_px;
         self.wake();
     }
+
+    pub fn set_hardware_keyboard(&self, connected: bool) {
+        self.hardware_keyboard.store(connected, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub fn hardware_keyboard(&self) -> bool {
+        self.hardware_keyboard.load(Ordering::Relaxed)
+    }
 }
 
 pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
@@ -143,6 +155,11 @@ pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
             let mut app = FilmcraftApp::new(session);
             app.audio = Some(Box::new(crate::audio::AndroidAudioOut::new()));
             app.ui.touch_mods.visible = true;
+            app.ui.touch_mods.set_hardware_keyboard(hub.hardware_keyboard());
+            if app.ui.workspace == "Editing" {
+                app.ui.workspace = "Tablet".into();
+                app.ui.dock = filmcraft_ui_egui::dock::workspace("Tablet");
+            }
             app.hooks.run_dialog = Some(Box::new(move |dialog| files.run_dialog(dialog)));
             app.hooks.clipboard_text = Some(Box::new(jni_bridge::get_clipboard_text));
             app.hooks.open_url = Some(Box::new(jni_bridge::open_url));
@@ -180,10 +197,12 @@ impl eframe::App for AndroidShell {
         raw.events.append(&mut *ime);
         drop(ime);
 
+        self.app.ui.touch_mods.set_hardware_keyboard(self.hub.hardware_keyboard());
         self.app.raw_input_hook(ctx, raw);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        apply_tablet_ergonomics(ui.ctx());
         self.app.ui(ui, frame);
         let (wants_ime, copied) = ui.ctx().output(|o| {
             let copied = o.commands.iter().find_map(|cmd| match cmd {
@@ -207,6 +226,17 @@ impl eframe::App for AndroidShell {
     fn on_exit(&mut self) {
         self.app.on_exit();
     }
+}
+
+fn apply_tablet_ergonomics(ctx: &egui::Context) {
+    ctx.all_styles_mut(|s| {
+        s.interaction.selectable_labels = false;
+        s.interaction.resize_grab_radius_side = 12.0;
+        s.interaction.resize_grab_radius_corner = 16.0;
+        s.spacing.interact_size.y = s.spacing.interact_size.y.max(28.0);
+        s.spacing.scroll.bar_width = 12.0;
+        s.spacing.scroll.floating_width = 10.0;
+    });
 }
 
 fn android_meta_to_modifiers(meta: i32) -> Modifiers {

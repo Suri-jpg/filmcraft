@@ -177,8 +177,8 @@ pub fn display_name(name: &str) -> &str {
     }
 }
 
-pub const WORKSPACES: [&str; 10] =
-    ["Editing", "Assembly", "Color", "Effects", "Audio", "Captions and Graphics", "Vertical", "Learning", "Review", "All Panels"];
+pub const WORKSPACES: [&str; 11] =
+    ["Editing", "Assembly", "Color", "Effects", "Audio", "Captions and Graphics", "Vertical", "Tablet", "Learning", "Review", "All Panels"];
 
 /// The user's workspaces file, beside `preferences.json` in the data directory.
 pub const WORKSPACES_FILE: &str = "workspaces.json";
@@ -694,6 +694,15 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                 bottom_editing(),
             ),
             tabs(&[Program], 0),
+        ),
+        "Tablet" => vsplit(
+            Ratio(0.56),
+            hsplit(
+                Ratio(0.68),
+                tabs(&[Program, Source], 0),
+                tabs(&[Project, EffectControls, Properties, Effects, LumetriColor, EssentialGraphics, MediaBrowser], 0),
+            ),
+            bottom_editing(),
         ),
         "All Panels" => vsplit(
             Ratio(0.5),
