@@ -33,7 +33,15 @@ javac --release 11 -cp "$ANDROID_JAR" -d "$WORK_DIR/classes" \
 find "$WORK_DIR/classes" -name '*.class' -print0 | xargs -0 "$D8" --min-api 26 --lib "$ANDROID_JAR" --output "$WORK_DIR/dex"
 
 "$AAPT2" compile --dir "$WORK_DIR/res" -o "$WORK_DIR/res.zip"
+VERSION_ARGS=()
+if [[ -n "${ANDROID_VERSION_CODE:-}" ]]; then
+  VERSION_ARGS+=(--version-code "$ANDROID_VERSION_CODE")
+fi
+if [[ -n "${ANDROID_VERSION_NAME:-}" ]]; then
+  VERSION_ARGS+=(--version-name "$ANDROID_VERSION_NAME")
+fi
 "$AAPT2" link \
+  "${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}" \
   -o "$WORK_DIR/unaligned.apk" \
   --manifest "$ROOT_DIR/packaging/android/AndroidManifest.xml" \
   -I "$ANDROID_JAR" \
@@ -42,6 +50,11 @@ find "$WORK_DIR/classes" -name '*.class' -print0 | xargs -0 "$D8" --min-api 26 -
 
 cp "$WORK_DIR/dex/classes.dex" "$WORK_DIR/classes.dex"
 cp "$SO_PATH" "$WORK_DIR/lib/arm64-v8a/libfilmcraft_android.so"
+LLVM_STRIP="$(find "${ANDROID_NDK_HOME:-$ANDROID_SDK/ndk}" -name llvm-strip -type f 2>/dev/null | head -n 1 || true)"
+if [[ -n "$LLVM_STRIP" ]]; then
+  echo "Stripping debug symbols with $LLVM_STRIP"
+  "$LLVM_STRIP" --strip-unneeded "$WORK_DIR/lib/arm64-v8a/libfilmcraft_android.so"
+fi
 
 (
   cd "$WORK_DIR"
