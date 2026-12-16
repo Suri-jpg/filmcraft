@@ -276,6 +276,39 @@ pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnA
     shell::hub().request_pause_flush();
 }
 
+// SAFETY: Called by `FilmCraftActivity` via JNI after shared fonts finish mirroring to disk.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnFontsSynced(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    paths_arr: JObjectArray<'_>,
+) {
+    if paths_arr.is_null() {
+        return;
+    }
+    let count = env.get_array_length(&paths_arr).unwrap_or(0);
+    let mut paths = Vec::new();
+    for idx in 0..count {
+        if let Ok(elem) = env.get_object_array_element(&paths_arr, idx)
+            && !elem.is_null()
+            && let Ok(s) = env.get_string(&JString::from(elem))
+        {
+            paths.push(String::from(s));
+        }
+    }
+    if paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for p in paths {
+            if let Ok(bytes) = std::fs::read(&p) {
+                let _ = filmcraft_text::fonts::add_font_data(bytes);
+            }
+        }
+        shell::hub().wake();
+    });
+}
+
 // SAFETY: Called by `FilmCraftActivity` via JNI when SAF open picker returns mirrored local paths.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_storyteller_filmcraft_FilmCraftActivity_nativeOnSafOpened(

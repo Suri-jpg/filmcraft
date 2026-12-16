@@ -26,6 +26,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 filmcraft-engine = { workspace = true }
+filmcraft-text = { workspace = true }
 filmcraft-ui-egui = { workspace = true }
 filmcraft-project = { workspace = true }
 filmcraft-format = { workspace = true }
