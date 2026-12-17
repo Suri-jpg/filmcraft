@@ -512,8 +512,9 @@ fn show_radial_menu(state: &mut TouchModifiersState, ctx: &egui::Context, t: &To
         ("UNDO", QueuedAction::Undo),
         ("REDO", QueuedAction::Redo),
     ];
-    let outer_r = 104.0_f32;
-    let inner_r = 28.0_f32;
+    let scale = 0.95 + 0.05 * anim.clamp(0.0, 1.0);
+    let outer_r = 104.0_f32 * scale;
+    let inner_r = 28.0_f32 * scale;
     let raw_center = state.radial_pos.unwrap_or_else(|| screen.center());
     let center = pos2(
         raw_center.x.clamp(screen.min.x + outer_r + 12.0, (screen.max.x - outer_r - 12.0).max(screen.min.x + outer_r + 12.0)),
@@ -535,7 +536,7 @@ fn show_radial_menu(state: &mut TouchModifiersState, ctx: &egui::Context, t: &To
 
             // Outer ring surface + subtle shadow
             p.circle_filled(c + vec2(0.0, 4.0), outer_r + 2.0, Color32::from_black_alpha(110));
-            p.circle_filled(c, outer_r, Color32::from_rgba_unmultiplied(t.panel_bg.r(), t.panel_bg.g(), t.panel_bg.b(), 244));
+            p.circle_filled(c, outer_r, Color32::from_rgba_unmultiplied(t.panel_bg.r(), t.panel_bg.g(), t.panel_bg.b(), (244.0 * anim.clamp(0.0, 1.0)) as u8));
             p.circle_stroke(c, outer_r, Stroke::new(1.2, t.field_border));
 
             let hover_idx = resp.hover_pos().and_then(|hp| {
@@ -774,7 +775,8 @@ fn hold_or_tap_button(ui: &mut Ui, label: &str, held: bool, t: &Tokens, size: Ve
 }
 
 fn action_button(ui: &mut Ui, label: &str, t: &Tokens, size: Vec2) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (alloc, resp) = ui.allocate_exact_size(size, Sense::click());
+    let rect = if resp.is_pointer_button_down_on() { alloc.shrink(1.5) } else { alloc };
     let bg = if resp.is_pointer_button_down_on() {
         t.accent
     } else if resp.hovered() {
@@ -965,4 +967,21 @@ mod tests {
         assert!(s2.show_transport);
         assert_eq!(s2.origin, Some(pos2(120.5, 340.0)));
     }
+}
+
+fn shared_fonts_active(ctx: &egui::Context) -> bool {
+    let key = egui::Id::unique("craft_shared_fonts_active");
+    let time = ctx.input(|i| i.time);
+    let cached: Option<(f64, bool)> = ctx.data(|d| d.get_temp(key));
+    if let Some((at, active)) = cached
+        && (time - at).abs() < 2.0
+    {
+        return active;
+    }
+    let active = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".local/share/fonts"))
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .is_some_and(|mut it| it.next().is_some());
+    ctx.data_mut(|d| d.insert_temp(key, (time, active)));
+    active
 }
