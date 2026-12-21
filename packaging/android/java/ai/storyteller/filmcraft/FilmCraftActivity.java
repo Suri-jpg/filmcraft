@@ -83,6 +83,7 @@ public class FilmCraftActivity extends NativeActivity {
     private boolean resettingImeText = false;
     private boolean imeVisible = false;
     private long lastBackPressMs = 0L;
+    private CraftLinkClient craftLink;
     private boolean lastHardwareKeyboard = false;
     private volatile String cachedClipboardText = null;
     private ClipboardManager.OnPrimaryClipChangedListener clipListener;
@@ -123,6 +124,18 @@ public class FilmCraftActivity extends NativeActivity {
         initSafSaveSync();
         updateHardwareKeyboardState(getResources().getConfiguration(), true);
         handleIncomingIntent(getIntent());
+        craftLink = new CraftLinkClient(this, new CraftLinkClient.FileCallback() {
+            @Override
+            public void onFilesReceived(String[] paths) {
+                nativeOnIncomingFiles(paths);
+            }
+
+            @Override
+            public void onFontsSynced(String[] newPaths) {
+                nativeOnFontsSynced(newPaths);
+            }
+        });
+        craftLink.onCreate(getIntent());
         cleanupOldSafMirrors();
     }
 
@@ -130,6 +143,9 @@ public class FilmCraftActivity extends NativeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (craftLink != null && craftLink.handleIntent(intent)) {
+            return;
+        }
         handleIncomingIntent(intent);
     }
 
@@ -202,6 +218,9 @@ public class FilmCraftActivity extends NativeActivity {
         super.onResume();
         updateHardwareKeyboardState(getResources().getConfiguration(), false);
         syncSharedFontsAsync(false);
+        if (craftLink != null) {
+            craftLink.onResume();
+        }
     }
 
     private File sharedFontsDir() {
@@ -415,6 +434,9 @@ public class FilmCraftActivity extends NativeActivity {
 
     @Override
     protected void onPause() {
+        if (craftLink != null) {
+            craftLink.onPause();
+        }
         nativeOnAppPause();
         stopAudioOut();
         flushSafSavesAsync();
@@ -448,6 +470,9 @@ public class FilmCraftActivity extends NativeActivity {
         syncAllSafTargets(true);
         syncScheduler.shutdownNow();
         ioExecutor.shutdown();
+        if (craftLink != null) {
+            craftLink.onDestroy();
+        }
         super.onDestroy();
     }
 
@@ -1289,4 +1314,10 @@ public class FilmCraftActivity extends NativeActivity {
         Toast.makeText(this, "Volte novamente para sair (projeto salvo)", Toast.LENGTH_SHORT).show();
     }
 
+
+    public void handleLinkAction(final int action) {
+        if (craftLink != null) {
+            craftLink.handleAction(action);
+        }
+    }
 }

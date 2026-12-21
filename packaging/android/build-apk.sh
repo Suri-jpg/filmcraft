@@ -28,7 +28,8 @@ cp "$ROOT_DIR/assets/app-icon/hicolor/256x256/apps/ai.storyteller.filmcraft.png"
 cp "$ROOT_DIR/assets/app-icon/hicolor/512x512/apps/ai.storyteller.filmcraft.png" "$WORK_DIR/res/mipmap-xxxhdpi/ic_launcher.png"
 
 javac --release 11 -cp "$ANDROID_JAR" -d "$WORK_DIR/classes" \
-  "$ROOT_DIR/packaging/android/java/ai/storyteller/filmcraft/FilmCraftActivity.java"
+  "$ROOT_DIR/packaging/android/java/ai/storyteller/filmcraft/FilmCraftActivity.java" \
+  "$ROOT_DIR/packaging/android/java/ai/storyteller/filmcraft/CraftLinkClient.java"
 
 find "$WORK_DIR/classes" -name '*.class' -print0 | xargs -0 "$D8" --min-api 26 --lib "$ANDROID_JAR" --output "$WORK_DIR/dex"
 
