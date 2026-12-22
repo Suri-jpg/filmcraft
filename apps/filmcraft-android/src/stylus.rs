@@ -26,6 +26,8 @@ pub const ACTION_POINTER_UP: i32 = 6;
 pub const ACTION_HOVER_MOVE: i32 = 7;
 pub const ACTION_HOVER_ENTER: i32 = 9;
 pub const ACTION_HOVER_EXIT: i32 = 10;
+pub const ACTION_BUTTON_PRESS: i32 = 11;
+pub const ACTION_BUTTON_RELEASE: i32 = 12;
 
 pub const BUTTON_SECONDARY: i32 = 1 << 1;
 pub const BUTTON_TERTIARY: i32 = 1 << 2;
@@ -92,6 +94,8 @@ pub struct AndroidPointers {
     multi_tap_invalidated: bool,
     radial_trigger: Option<Pos2>,
     haptics: Vec<i32>,
+    pressed_this_drain: bool,
+    prev_hover_btn: bool,
 }
 
 impl AndroidPointers {
@@ -116,6 +120,7 @@ impl AndroidPointers {
     pub fn drain_events(&mut self, pixels_per_point: f32) -> Vec<Event> {
         let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 { pixels_per_point } else { 1.0 };
         let mut out = Vec::new();
+        self.pressed_this_drain = false;
         if let Some((pos, button)) = self.deferred_release.take() {
             out.push(Event::PointerButton { pos, button, pressed: false, modifiers: Modifiers::NONE });
         }
@@ -182,17 +187,22 @@ impl AndroidPointers {
 
     fn handle_stylus(&mut self, batch: &MotionBatch, last: MotionSample, pos: Pos2, scale: f32, out: &mut Vec<Event>) {
         let id = batch.pointer_id;
-        let barrel = (batch.buttons & BUTTON_STYLUS_PRIMARY) != 0;
-        let button = if barrel { PointerButton::Secondary } else { PointerButton::Primary };
+        let side_btn = (batch.buttons & BUTTON_STYLUS_PRIMARY) != 0;
+        let button = if side_btn { PointerButton::Secondary } else { PointerButton::Primary };
         let force = Some(last.pressure.clamp(0.0, 1.0));
 
         match batch.action {
             ACTION_DOWN | ACTION_POINTER_DOWN => {
+                if let Some((def_pos, def_btn)) = self.deferred_release.take() {
+                    out.push(Event::PointerButton { pos: def_pos, button: def_btn, pressed: false, modifiers: Modifiers::NONE });
+                }
                 self.cancel_fingers(pos, out);
                 self.pen = Some(id);
                 self.pen_hovering = false;
+                self.prev_hover_btn = side_btn;
                 out.push(touch_ev(PEN_DEVICE, id, TouchPhase::Start, pos, force));
                 self.emit_press(id, pos, button, out);
+                self.pressed_this_drain = true;
             }
             ACTION_MOVE if self.pen == Some(id) => {
                 for s in batch.samples.iter().take(batch.samples.len().saturating_sub(1)) {
@@ -203,14 +213,30 @@ impl AndroidPointers {
                 out.push(touch_ev(PEN_DEVICE, id, TouchPhase::Move, pos, force));
                 out.push(Event::PointerMoved(pos));
             }
+            ACTION_BUTTON_PRESS => {
+                if self.pen.is_none() && side_btn {
+                    self.radial_trigger = Some(pos);
+                    self.haptics.push(2);
+                }
+                self.prev_hover_btn = side_btn;
+            }
+            ACTION_BUTTON_RELEASE => {
+                self.prev_hover_btn = false;
+            }
             ACTION_HOVER_ENTER | ACTION_HOVER_MOVE => {
                 self.pen_hovering = true;
+                if side_btn && !self.prev_hover_btn && self.pen.is_none() {
+                    self.radial_trigger = Some(pos);
+                    self.haptics.push(2);
+                }
+                self.prev_hover_btn = side_btn;
                 if self.primary.is_none() {
                     out.push(Event::PointerMoved(pos));
                 }
             }
             ACTION_HOVER_EXIT => {
                 self.pen_hovering = false;
+                self.prev_hover_btn = false;
                 if self.primary.is_none() {
                     out.push(Event::PointerGone);
                 }
@@ -221,7 +247,13 @@ impl AndroidPointers {
                     self.pen = None;
                     out.push(touch_ev(PEN_DEVICE, id, phase, pos, force));
                     if self.primary == Some(id) {
-                        self.emit_release(pos, out);
+                        if batch.action != ACTION_CANCEL && self.pressed_this_drain {
+                            let btn = self.button.take().unwrap_or(PointerButton::Primary);
+                            self.primary = None;
+                            self.deferred_release = Some((pos, btn));
+                        } else {
+                            self.emit_release(pos, out);
+                        }
                     }
                 }
             }
@@ -250,10 +282,11 @@ impl AndroidPointers {
             self.pending_primary = None;
             self.finger_down = None;
             self.long_press_fired = false;
+            let (mid, dist) = two_finger_metrics(&self.fingers);
             if self.primary.is_some() {
                 self.emit_release(pos, out);
-                out.push(Event::PointerGone);
             }
+            out.push(Event::PointerMoved(mid));
             self.two_finger_active = true;
             if self.multi_tap_start.is_none() {
                 self.multi_tap_start = Some(Instant::now());
@@ -265,7 +298,6 @@ impl AndroidPointers {
                 self.multi_tap_origins.push((id, pos));
             }
             self.multi_tap_max_fingers = self.multi_tap_max_fingers.max(self.fingers.len());
-            let (mid, dist) = two_finger_metrics(&self.fingers);
             self.prev_mid = Some(mid);
             self.prev_dist = Some(dist);
         } else if !self.two_finger_active && self.primary.is_none() {
@@ -411,6 +443,7 @@ impl AndroidPointers {
             return;
         }
         let (mid, dist) = two_finger_metrics(&self.fingers);
+        out.push(Event::PointerMoved(mid));
         if let Some(pm) = self.prev_mid {
             let delta = mid - pm;
             if delta.length_sq() > 0.01 {
@@ -577,7 +610,8 @@ mod tests {
             samples: vec![sample(240.0, 160.0, 1.0)],
         });
         let move_evs = ptrs.drain_events(1.0);
-        assert!(!move_evs.iter().any(|e| matches!(e, Event::PointerMoved(_))));
+        assert!(!move_evs.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })));
+        assert!(move_evs.iter().any(|e| matches!(e, Event::PointerMoved(_))));
         assert!(move_evs.iter().any(|e| matches!(e, Event::MouseWheel { delta, .. } if delta.y < 0.0)));
         assert!(move_evs.iter().any(|e| matches!(e, Event::Zoom(z) if *z > 1.0)));
     }
